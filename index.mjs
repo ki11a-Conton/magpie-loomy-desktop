@@ -1,0 +1,201 @@
+// @ki11a-conton/opencode-loomy-desktop-auth — Loomy Agent（讯飞 Loomy 桌面端 v2.0.2）的 magpie/OpenCode 供应商插件。
+//
+// 能力：
+//  - 浏览器登录：自动捕捉（CDP 启动 Chrome/Edge，读 loomy_web_session）/ 粘贴登录令牌（loomy-desktop://auth/callback?...）
+//  - 反代全部 Loomy 官方模型：chat completions、image generations、videos
+//  - 积分展示：每日积分 / 永久积分 / 全部总积分
+//  - 每日自动签到（auth.checkin）+ 手动签到（卡片按钮 auth.action，含 Geetest 安全验证页）
+//  - 反风控：Desktop 同款请求头、设备 ID、设备证据（X-Loomy-Device-Token）、会话续期、有界重试
+//  - 提示词清洗：系统消息里的第三方代理品牌身份句中性化、零宽/控制字符清理、body 白名单
+//
+// 跑在 Bun 插件宿主（可联网、可起子进程/浏览器、可读写 ~/.config/magpie/loomy-desktop）。
+import {
+  CLIENT_HEADER,
+  MODEL_BASE,
+  PROVIDER_ID,
+  PROVIDER_NAME,
+  WEBSITE,
+  WORKSPACE_BASE,
+} from './src/constants.mjs'
+import { EvidenceManager } from './src/evidence.mjs'
+import { startAutoLogin, startPasteLogin, toAuthSuccess } from './src/login.mjs'
+import { fallbackModels, fetchModelCatalog } from './src/models.mjs'
+import { createPointsService, CHECKIN_ACTION, _internal as pointsInternal } from './src/points.mjs'
+import { createModelFetch } from './src/proxy.mjs'
+import { SessionManager, authCookie } from './src/session.mjs'
+import { WorkspaceClient, buildAuthFromCookie, normalizeCookie } from './src/workspace.mjs'
+
+function makeLogger(client) {
+  return (message) => {
+    const text = String(message ?? '')
+    if (String(process.env.LOOMY_DESKTOP_DEBUG ?? '1') === '0') return
+    try {
+      if (typeof client?.app?.log === 'function') {
+        client.app.log({ body: { service: PROVIDER_ID, level: 'info', message: text } })
+        return
+      }
+    } catch { /* 宿主 log 不可用时退回 console */ }
+    try { console.error(text) } catch { /* ignore */ }
+  }
+}
+
+export function LoomyDesktopAuthPlugin(input = {}) {
+  const client = input?.client ?? null
+  const magpie = input?.magpie ?? null
+  const log = makeLogger(client)
+  const sessions = new SessionManager({ client, log, providerId: PROVIDER_ID })
+  const evidence = new EvidenceManager({ log })
+  const clientFor = (auth) => new WorkspaceClient({
+    baseUrl: auth?.workspaceBase || WORKSPACE_BASE,
+    cookie: authCookie(auth),
+  })
+  const actionsSupported = Boolean(magpie?.cardActions)
+  const points = createPointsService({
+    clientFor,
+    evidence,
+    log,
+    actionsSupported,
+  })
+
+  const auth = {
+    provider: PROVIDER_ID,
+    maxConcurrency: 64,
+    refreshLead: 5 * 60 * 1000,
+    methods: [
+      {
+        type: 'oauth',
+        label: 'Loomy 浏览器登录（自动捕捉登录态）',
+        authorize: async () => startAutoLogin({ workspaceBase: WORKSPACE_BASE, log }),
+      },
+      {
+        type: 'oauth',
+        label: 'Loomy 登录令牌粘贴（回调链接）',
+        authorize: async () => startPasteLogin({ workspaceBase: WORKSPACE_BASE, log }),
+      },
+      {
+        type: 'oauth',
+        label: 'Loomy 网页 Cookie 粘贴（loomy_web_session）',
+        prompts: [
+          {
+            type: 'password',
+            key: 'cookie',
+            message: '粘贴 loomy.xunfei.cn 的 loomy_web_session 值（或整段 Cookie 头）',
+            required: true,
+          },
+        ],
+        authorize: async (inputs) => {
+          const cookie = normalizeCookie(inputs?.cookie ?? '')
+          if (!cookie) throw new Error('请填写 loomy_web_session（在已登录 loomy.xunfei.cn 的浏览器开发者工具 Cookie 里复制）')
+          return {
+            url: '',
+            instructions: '已收到 Cookie，确认后校验登录态并换取模型会话…',
+            method: 'auto',
+            callback: async () => {
+              const auth = await buildAuthFromCookie({ cookie, workspaceBase: WORKSPACE_BASE })
+              log(`[loomy-desktop] Cookie 登录成功：${auth.phone || auth.userId}`)
+              return toAuthSuccess(auth)
+            },
+          }
+        },
+      },
+    ],
+
+    async loader(getAuth) {
+      const cached = await Promise.resolve().then(() => getAuth()).catch(() => null)
+      const proxyFetch = createModelFetch({
+        getAuth,
+        sessions,
+        evidence,
+        log,
+      })
+      return {
+        baseURL: String(cached?.modelBaseUrl || MODEL_BASE).replace(/\/+$/, ''),
+        apiKey: typeof cached?.access === 'string' ? cached.access : 'loomy',
+        headers: {},
+        fetch: proxyFetch,
+      }
+    },
+
+    async usage(getAuth, _provider, options = {}) {
+      const account = await Promise.resolve().then(() => getAuth()).catch(() => null)
+      return points.usage(account, { signal: options?.signal })
+    },
+
+    async refresh(account) {
+      const renewed = await sessions.renewModelSession(account)
+      return {
+        access: renewed.access,
+        refresh: renewed.refresh,
+        expires: renewed.expires,
+        cookie: renewed.cookie,
+        workspaceBase: renewed.workspaceBase,
+        ...(renewed.modelBaseUrl ? { modelBaseUrl: renewed.modelBaseUrl } : {}),
+        ...(renewed.deviceId ? { deviceId: renewed.deviceId } : {}),
+      }
+    },
+
+    async checkin(getAuth, _provider, options = {}) {
+      return points.autoCheckin(getAuth, _provider, options)
+    },
+
+    async action(getAuth, _provider, params = {}) {
+      return points.action(getAuth, _provider, params)
+    },
+  }
+
+  return {
+    async config(cfg) {
+      cfg.provider ??= {}
+      const existing = cfg.provider[PROVIDER_ID] ?? {}
+      const hasModels = existing.models && typeof existing.models === 'object' && Object.keys(existing.models).length > 0
+      cfg.provider[PROVIDER_ID] = {
+        ...existing,
+        name: existing.name ?? PROVIDER_NAME,
+        npm: existing.npm ?? '@ai-sdk/openai-compatible',
+        api: existing.api ?? MODEL_BASE,
+        website: existing.website || WEBSITE,
+        models: hasModels ? existing.models : fallbackModels(),
+      }
+    },
+
+    auth,
+
+    provider: {
+      id: PROVIDER_ID,
+      async models(provider, { auth: account } = {}) {
+        if (!account || (!account.access && !account.cookie && !account.refresh)) return provider.models
+        let current = account
+        try {
+          current = await sessions.ensureModelSession(account, {})
+        } catch (error) {
+          if (error?.signIn === 'expired') throw Object.assign(new Error(error.message), { signIn: 'expired' })
+          // 续期失败但仍可尝试用旧 session 拉目录
+        }
+        const catalog = await fetchModelCatalog({ auth: current, log })
+        if (catalog.source === 'fallback') {
+          // 拉不到线上目录：保留 magpie 已有的模型列表
+          return provider.models
+        }
+        return catalog.models
+      },
+    },
+
+    'chat.headers': async (chatInput, output) => {
+      const sessionId = String(chatInput?.sessionID ?? '').trim()
+      if (!sessionId) return
+      output.headers ??= {}
+      output.headers['x-magpie-loomy-session'] = sessionId
+    },
+  }
+}
+
+export const _internal = {
+  PROVIDER_ID,
+  PROVIDER_NAME,
+  CLIENT_HEADER,
+  MODEL_BASE,
+  WORKSPACE_BASE,
+  CHECKIN_ACTION,
+  points: pointsInternal,
+  defaultPlugin: LoomyDesktopAuthPlugin,
+}

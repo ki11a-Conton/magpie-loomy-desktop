@@ -1,0 +1,51 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Tag matches package.json
+        run: |
+          version="$(node -p "JSON.parse(require('fs').readFileSync('package.json', 'utf8')).version")"
+          tag="${GITHUB_REF_NAME#v}"
+          if [ "$version" != "$tag" ]; then
+            echo "tag $GITHUB_REF_NAME does not match package.json version $version" >&2
+            exit 1
+          fi
+          echo "releasing $version"
+      - name: Test
+        run: bun test
+      - name: Build package archives
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          name="magpie-loomy-desktop"
+          stage="dist/${name}"
+          mkdir -p "$stage"
+          cp -r index.mjs src scripts README.md LICENSE CHANGELOG.md docs "$stage/"
+          cp package.json "$stage/"
+          (cd dist && zip -r "${name}-v${version}.zip" "$name" >/dev/null)
+          tar -czf "dist/${name}-v${version}.tar.gz" -C dist "$name"
+          ls -l dist
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/*.zip dist/*.tar.gz --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes dist/*.zip dist/*.tar.gz
+          fi

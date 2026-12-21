@@ -1,0 +1,69 @@
+{
+  "name": "@ki11a-conton/opencode-loomy-desktop-auth",
+  "version": "0.1.0",
+  "description": "Loomy Agent 官方模型反代：浏览器登录捕捉登录态、每日/永久/总积分显示、每日自动与手动签到、反风控与提示词清洗",
+  "author": "ki11a-Conton",
+  "license": "MIT",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "src",
+    "scripts",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "keywords": [
+    "magpie",
+    "opencode",
+    "opencode-plugin",
+    "opencode-auth",
+    "loomy",
+    "loomy-desktop",
+    "provider",
+    "magpie-plugin",
+    "loomy-agent",
+    "iflytek"
+  ],
+  "homepage": "https://github.com/ki11a-Conton/magpie-loomy-desktop#readme",
+  "bugs": {
+    "url": "https://github.com/ki11a-Conton/magpie-loomy-desktop/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ki11a-Conton/magpie-loomy-desktop.git"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "test": "bun test"
+  },
+  "magpie": {
+    "name": "Loomy Agent",
+    "icon": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABIAAAASCAYAAABWzo5XAAAAtGVYSWZJSSoACAAAAAYAEgEDAAEAAAABAAAAGgEFAAEAAABWAAAAGwEFAAEAAABeAAAAKAEDAAEAAAACAAAAEwIDAAEAAAABAAAAaYcEAAEAAABmAAAAAAAAAEgAAAABAAAASAAAAAEAAAAGAACQBwAEAAAAMDIxMAGRBwAEAAAAAQIDAACgBwAEAAAAMDEwMAGgAwABAAAA//8AAAKgBAABAAAAEgAAAAOgBAABAAAAEgAAAAAAAABm4g39AAAACXBIWXMAAAsTAAALEwEAmpwYAAAD5UlEQVQ4jXWUC0ybVRTHGYlLTJxm083EaciiNj6WDNmmTDMKkTkfmLGSAeKyqYNlDwabguCiK4/BRIFtaDferGthsE6QgdJNCSAweRUoFD76oLSV0lJ0Q1o+oN/33b8pabHZspvc3Jxz7/ndc2/+5/j4eA0Aq1zTy3405XXeHtn+iDe9/UIIfb1tn4dBnDT91gToHy4mfqbJ/ToWv9M6eydnGRy2TxaCpoPcAa7zvg9A3OvjWtomkju0S42cAfFhO3D6ZAzJKhYSabsUTTBDvmRwamhLCYC17hjfByCqBeuvDZwOlQ4lW1D+LRsXtIU77O9HigQh5HLULk6YEM1KWyVcI0wYmjc3A1j3P8MN0i/9I2pgtZAuqJgfxd+T49tfwcHXNiGJvxkp72wD/+nVOObvh4b4GCLrkjnrYYRucabM80xPVjtv2dWLYscgro01ky8/5CPG3w9n3g2ApjQTpvpSnD8Yhu8iQ1F+IAw5ceFEerePNDnULMMwb6/8EUVbL9VxWkinu9kzsfsQ+fJGZO0NQlv6ETCtNWAUcszUFSJjdwCOvMHD4QA/XOn5ia3DBEbt5gpPNo/csesHqhdHIDbf4TKiglFzNAr5x6KRFhkCtNeAKs1CS/pRZH+wDR9t3ojo59eioDqPk2Ecf8zpBgGscYGearHrzJWOQVy1DxFpfjLo0nP4uyoXVPE3wHAzChOjkBoRjNoTEYh69Rl8HshDwY0LpJpT4/bsmAXAs27QuLlqXolL8jIiSj4ER2UOpssy0ZoYC23hOdyTXQDzSwm6sk8ge9cWJAXyUCzJIZVOygWyAnjOBVrdSRuVVbMKnC9M51LC+TBVZOBfWS70Z09CL0qDs7EIqvxk2MqFGM1JgIC3AZdvirjrrBrtczqlSzrL/zTinCmqt3Yj7ZMwdvsaXxR/lYjFjjrcFsbBIDqFgkN7kBAtwIGgrfh06wtI3bsTVZMdbC0mMLJgEXsrO6Qi8wtGsOkJcjY+jkyNG2BSKtBZew1qSR5arohgM5qQdzoVghfXI+O9QHIxaT9pVLcRBtjt4SyLqUlcUnoqPBRmnZ6xTRjImEKB4e4uTGo0MI6o8Bc1CrWi35UV+filDc6ssB3o/7lassLwKpF1eopqnjVPQduv4Abb21hK0cvdapWTut9uElVvNzel0bKdcjl3/H0+JLkZHQDWe5eZN+zJuzZbuZEaZUd7/oS6r4doBvox1tcLjaKX2CYMuGexELPRKPFAhPd3AKFQ6HIstxKACTYb9OUGilLqlAPW6eE+65xWNbRgn7/KMEyou+JXuWMe2pNWNgE85hKbSyfL6vW69P7G9h+ezPeWXgO+PwAAAABJRU5ErkJggg==",
+    "maxConcurrency": 64,
+    "summary": {
+      "en": "Loomy Agent (iFlytek Loomy desktop) provider: browser sign-in capture, all official models, points display (daily/permanent/total), daily and manual check-in, anti-risk headers and prompt cleaning.",
+      "zh": "Loomy Agent（讯飞 Loomy 桌面端）供应商：浏览器登录捕捉登录态、反代全部官方模型、每日/永久/总积分显示、每日自动与手动签到、反风控请求头与提示词清洗。"
+    },
+    "providers": {
+      "loomy-desktop": {
+        "id": "loomy-desktop",
+        "name": "Loomy Agent",
+        "website": "https://loomy.xunfei.cn",
+        "api": "https://loomyad.xunfei.cn/api/v1",
+        "icon": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABIAAAASCAYAAABWzo5XAAAAtGVYSWZJSSoACAAAAAYAEgEDAAEAAAABAAAAGgEFAAEAAABWAAAAGwEFAAEAAABeAAAAKAEDAAEAAAACAAAAEwIDAAEAAAABAAAAaYcEAAEAAABmAAAAAAAAAEgAAAABAAAASAAAAAEAAAAGAACQBwAEAAAAMDIxMAGRBwAEAAAAAQIDAACgBwAEAAAAMDEwMAGgAwABAAAA//8AAAKgBAABAAAAEgAAAAOgBAABAAAAEgAAAAAAAABm4g39AAAACXBIWXMAAAsTAAALEwEAmpwYAAAD5UlEQVQ4jXWUC0ybVRTHGYlLTJxm083EaciiNj6WDNmmTDMKkTkfmLGSAeKyqYNlDwabguCiK4/BRIFtaDferGthsE6QgdJNCSAweRUoFD76oLSV0lJ0Q1o+oN/33b8pabHZspvc3Jxz7/ndc2/+5/j4eA0Aq1zTy3405XXeHtn+iDe9/UIIfb1tn4dBnDT91gToHy4mfqbJ/ToWv9M6eydnGRy2TxaCpoPcAa7zvg9A3OvjWtomkju0S42cAfFhO3D6ZAzJKhYSabsUTTBDvmRwamhLCYC17hjfByCqBeuvDZwOlQ4lW1D+LRsXtIU77O9HigQh5HLULk6YEM1KWyVcI0wYmjc3A1j3P8MN0i/9I2pgtZAuqJgfxd+T49tfwcHXNiGJvxkp72wD/+nVOObvh4b4GCLrkjnrYYRucabM80xPVjtv2dWLYscgro01ky8/5CPG3w9n3g2ApjQTpvpSnD8Yhu8iQ1F+IAw5ceFEerePNDnULMMwb6/8EUVbL9VxWkinu9kzsfsQ+fJGZO0NQlv6ETCtNWAUcszUFSJjdwCOvMHD4QA/XOn5ia3DBEbt5gpPNo/csesHqhdHIDbf4TKiglFzNAr5x6KRFhkCtNeAKs1CS/pRZH+wDR9t3ojo59eioDqPk2Ecf8zpBgGscYGearHrzJWOQVy1DxFpfjLo0nP4uyoXVPE3wHAzChOjkBoRjNoTEYh69Rl8HshDwY0LpJpT4/bsmAXAs27QuLlqXolL8jIiSj4ER2UOpssy0ZoYC23hOdyTXQDzSwm6sk8ge9cWJAXyUCzJIZVOygWyAnjOBVrdSRuVVbMKnC9M51LC+TBVZOBfWS70Z09CL0qDs7EIqvxk2MqFGM1JgIC3AZdvirjrrBrtczqlSzrL/zTinCmqt3Yj7ZMwdvsaXxR/lYjFjjrcFsbBIDqFgkN7kBAtwIGgrfh06wtI3bsTVZMdbC0mMLJgEXsrO6Qi8wtGsOkJcjY+jkyNG2BSKtBZew1qSR5arohgM5qQdzoVghfXI+O9QHIxaT9pVLcRBtjt4SyLqUlcUnoqPBRmnZ6xTRjImEKB4e4uTGo0MI6o8Bc1CrWi35UV+filDc6ssB3o/7lassLwKpF1eopqnjVPQduv4Abb21hK0cvdapWTut9uElVvNzel0bKdcjl3/H0+JLkZHQDWe5eZN+zJuzZbuZEaZUd7/oS6r4doBvox1tcLjaKX2CYMuGexELPRKPFAhPd3AKFQ6HIstxKACTYb9OUGilLqlAPW6eE+65xWNbRgn7/KMEyou+JXuWMe2pNWNgE85hKbSyfL6vW69P7G9h+ezPeWXgO+PwAAAABJRU5ErkJggg==",
+        "subscription": {
+          "hasSubscription": true,
+          "billing": "积分",
+          "source": "https://loomy.xunfei.cn/api/workspace/auth/points-summary"
+        }
+      }
+    }
+  }
+}

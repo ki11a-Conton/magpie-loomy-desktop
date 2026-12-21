@@ -1,0 +1,860 @@
+// 模型反代核心：chat / images / videos。
+//  - 双头认证（Authorization: Bearer + token），与桌面端/社区实测一致
+//  - 风控头：X-Loomy-Client、X-Loomy-Device-ID、X-Loomy-Request-Purpose、traceparent、ChatId/TurnId/MsgId
+//  - 设备证据头（可用时附带；无可用证据时后台按需采集）
+//  - 提示词清洗 + body 白名单
+//  - 上游限流自适应：正常情况下不限速；429/限流信封时排队 + 冷却（尊重 Retry-After）+ 降并发，成功后恢复
+//  - 上游请求体 ~3 MiB 上限：主动 413（让宿主压缩上下文）；把网关的误导性 400 改写为 413
+//  - SSE 流式透传，并把 usage.points_consumed 映射为 usage.credit
+import {
+  AUTH_ERROR_CODE,
+  CLIENT_HEADER,
+  DEFAULT_MAX_CONCURRENCY,
+  DEFAULT_MAX_NETWORK_RETRIES,
+  DEFAULT_MAX_OVERLOAD_RETRIES,
+  DEFAULT_MAX_RATE_RETRIES,
+  DEFAULT_MAX_RETRY_WAIT_MS,
+  KERNEL_VALUE,
+  LOOMY_SIZE_REFUSAL_TEXT,
+  MODEL_BASE,
+  MODEL_BODY_CAP,
+  UPSTREAM_FAULT_TEXT,
+} from './constants.mjs'
+import {
+  LoomyApiError,
+  authBlockedResponse,
+  clipErrorDetail,
+  parseLegacyEnvelope,
+  providerErrorResponse,
+  signInExpiredResponse,
+  upstreamFaultResponse,
+} from './errors.mjs'
+import { getAccountLimiter } from './limiter.mjs'
+import { sanitizeChatBody } from './prompt-clean.mjs'
+import { resolveDeviceId } from './store.mjs'
+import {
+  applyPointsCredit,
+  clipText,
+  isPlainObject,
+  parseRetryAfterMs,
+  randomHex,
+  randomUuid,
+  readIncomingRequest,
+  safeJsonParse,
+  sha256Hex,
+} from './util.mjs'
+import { fetchModelCatalog } from './models.mjs'
+
+const CONVERSATION_HEADERS = [
+  'x-magpie-loomy-session',
+  'x-magpie-session',
+  'x-magpie-conversation',
+  'x-session-id',
+  'x-session-affinity',
+  'x-conversation-id',
+]
+
+/** 会话头 → 稳定的 UUID v4 形态 ChatId（同一会话 + 同一账号恒定，不暴露原 ID）。 */
+export function chatIdOf(auth, headers, loneChats) {
+  const who = String(auth?.userId || auth?.accountId || auth?.access || '')
+  let named = ''
+  for (const key of CONVERSATION_HEADERS) {
+    const value = headers?.get?.(key)
+    if (typeof value === 'string' && value.trim() !== '') {
+      named = value.trim()
+      break
+    }
+  }
+  if (!named) {
+    const key = who || 'lone'
+    if (!loneChats.has(key)) loneChats.set(key, randomUuid())
+    return loneChats.get(key)
+  }
+  const bytes = Buffer.from(sha256Hex(`loomy chat\0${who}\0${named}`), 'hex').subarray(0, 16)
+  bytes[6] = (bytes[6] & 0x0f) | 0x40
+  bytes[8] = (bytes[8] & 0x3f) | 0x80
+  const hex = bytes.toString('hex')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+}
+
+export function traceparent() {
+  return `00-${randomHex(16)}-${randomHex(8)}-01`
+}
+
+export function modelHeaders({
+  auth,
+  token,
+  purpose = '',
+  evidenceHeaders = {},
+  chatId = '',
+  msgId = '',
+  turnId = randomUuid(),
+  requestId = randomUuid(),
+  stream = false,
+  accept = 'application/json',
+  extra = {},
+}) {
+  const device = resolveDeviceId(auth)
+  const headers = {
+    Accept: accept,
+    'Content-Type': 'application/json',
+    // 真实桌面端抓包：只有 Authorization: Bearer <model-session>，没有额外的 token 头。
+    Authorization: `Bearer ${token}`,
+    'X-Loomy-Client': CLIENT_HEADER,
+    // 真实桌面端抓包：loomy-desktop/2.0.2 + X-Loomy-Kernel: pi/1.4.0 + X-Loomy-Request-Id: <uuid>。
+    'X-Loomy-Kernel': KERNEL_VALUE,
+    'X-Loomy-Request-Id': requestId,
+    ...(device ? { 'X-Loomy-Device-ID': device } : {}),
+    ...(purpose ? { 'X-Loomy-Request-Purpose': purpose } : {}),
+    traceparent: traceparent(),
+    TurnId: turnId,
+    ...(chatId ? { ChatId: chatId } : {}),
+    ...(msgId ? { MsgId: msgId } : {}),
+    ...evidenceHeaders,
+    ...extra,
+  }
+  return headers
+}
+
+export function pathNameOf(urlText) {
+  try {
+    return new URL(String(urlText)).pathname
+  } catch {
+    return ''
+  }
+}
+
+export function modelPathOf(pathname) {
+  const idx = pathname.indexOf('/api/v1')
+  if (idx >= 0) return pathname.slice(idx + '/api/v1'.length).replace(/^\/+/, '')
+  return pathname.replace(/^\/+/, '')
+}
+
+function isOverloadStatus(status) {
+  return status === 408 || status === 500 || status === 502 || status === 503 || status === 504 || status === 521 || status === 522 || status === 524
+}
+
+/** 从响应头取 Retry-After（支持秒 / HTTP 日期 / retry-after-ms）。 */
+export function retryAfterMsOf(response) {
+  const headers = response?.headers
+  if (!headers) return null
+  const msHeader = headers.get('retry-after-ms')
+  if (msHeader && /^\d+(?:\.\d+)?$/.test(msHeader.trim())) return Math.max(0, Math.round(Number(msHeader)))
+  const header = headers.get('retry-after')
+  if (header === null || header === undefined) return null
+  return parseRetryAfterMs(header)
+}
+
+const RATE_LIMIT_CODE_RE = /^(?:429|RATE_LIMITED|RATE_LIMIT|RATE_LIMIT_EXCEEDED|TOO_MANY_REQUESTS|THROTTLED)$/i
+const RATE_LIMIT_TEXT_RE = /(?:请求|操作|调用|访问)?(?:过于)?频繁|限流|too many requests|rate[\s_-]?limit|throttl/i
+
+/** 从 JSON 正文识别限流信封（有些网关用 HTTP 200 + 业务码/文案表示限流）。 */
+export function rateLimitSignalFromText(text) {
+  const payload = safeJsonParse(text)
+  if (!isPlainObject(payload)) return null
+  const code = String(payload.code ?? payload.error?.code ?? '').trim()
+  const message = [payload.desc, payload.message, payload.error?.message, payload.error]
+    .filter((part) => typeof part === 'string').join(' ').trim()
+  if (!RATE_LIMIT_CODE_RE.test(code) && !RATE_LIMIT_TEXT_RE.test(message)) return null
+  const numeric = Number(payload.retryAfterMs ?? payload.retryAfter ?? payload.retry_after_ms ?? payload.retry_after ?? payload.error?.retry_after)
+  return {
+    code,
+    message: clipText(message, 200),
+    retryAfterMs: Number.isFinite(numeric) && numeric > 0 ? Math.round(numeric) : null,
+  }
+}
+
+/**
+ * 窥探响应里的登录失效 / 限流信号（只在非 SSE 的 JSON 上 clone；大响应跳过）。
+ * @returns {Promise<{authDead: boolean, rateLimit: object|null}>}
+ */
+export async function peekJsonSignals(response) {
+  const out = { authDead: response.status === 401, rateLimit: null }
+  if (response.status >= 500) return out
+  const contentType = String(response.headers.get('content-type') ?? '').toLowerCase()
+  if (contentType.includes('text/event-stream') || !contentType.includes('json')) return out
+  const lengthHeader = Number(response.headers.get('content-length'))
+  if (Number.isFinite(lengthHeader) && lengthHeader > 1_500_000) return out
+  let text
+  try {
+    text = await response.clone().text()
+  } catch {
+    return out
+  }
+  const payload = safeJsonParse(text)
+  if (isPlainObject(payload)) {
+    if (payload.code === AUTH_ERROR_CODE || payload.code === 'UNAUTHENTICATED' || payload.code === 'CORE_CREDENTIAL_LOGIN_REQUIRED') {
+      out.authDead = true
+    }
+    out.rateLimit = rateLimitSignalFromText(text)
+  }
+  return out
+}
+
+/** 响应是否为登录失效（保留旧导出；只在 JSON/401 上判断，绝不 clone SSE 流）。 */
+export async function looksAuthDead(response) {
+  return (await peekJsonSignals(response)).authDead
+}
+
+/** Loomy 单请求 ~3 MiB 上限：主动 413，让宿主压缩上下文后重试。 */
+export function bodyTooLargeResponse(bytes, vendorSaid = '') {
+  const mb = (bytes / 1048576).toFixed(2)
+  const message = `请求体过大：${bytes} 字节（${mb} MB），超过 Loomy 单次请求约 3 MB 的上限。请压缩上下文（去掉旧的图片、超长工具结果或文件内容）后再试。${vendorSaid ? ` Loomy 原话：${vendorSaid}` : ''}`
+  const response = providerErrorResponse(413, message, { code: 'loomy_body_too_large', type: 'invalid_request_error' })
+  response.headers.set('x-loomy-vendor-status', '413')
+  return response
+}
+
+/** 网关对超限请求会回 HTTP 400 + 「请求有误，请重试；若多次出现请更新应用版本」；按 413 重新表述。 */
+export function mapSizeRefusal(status, text, requestBytes) {
+  if (![400, 413, 422].includes(status)) return null
+  if (!LOOMY_SIZE_REFUSAL_TEXT.test(String(text ?? ''))) return null
+  if (!(requestBytes > MODEL_BODY_CAP - 32 * 1024)) return null
+  return bodyTooLargeResponse(requestBytes, messageFromText(String(text ?? '')))
+}
+
+/** OpenAI 流式：把带 usage 的 data 帧加上 usage.credit，其余字节原样透传。 */
+export function streamWithPoints(response) {
+  if (!response.body) return response
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  const encoder = new TextEncoder()
+  const rewrite = (block) => {
+    const trimmed = block.trim()
+    if (!trimmed.startsWith('data:')) return null
+    const payload = trimmed.slice(5).trim()
+    if (payload === '' || payload === '[DONE]') return null
+    const value = safeJsonParse(payload)
+    if (!isPlainObject(value)) return null
+    if (!applyPointsCredit(value.usage)) return null
+    return `data: ${JSON.stringify(value)}`
+  }
+  const stream = new ReadableStream({
+    async start(controller) {
+      let buffer = ''
+      const flushBlock = (block, separator) => {
+        const rewritten = rewrite(block)
+        controller.enqueue(encoder.encode((rewritten ?? block) + separator))
+      }
+      try {
+        for (;;) {
+          const { value, done } = await reader.read()
+          if (done) break
+          buffer += decoder.decode(value, { stream: true })
+          for (;;) {
+            const lf = buffer.indexOf('\n\n')
+            const crlf = buffer.indexOf('\r\n\r\n')
+            if (lf === -1 && crlf === -1) break
+            let index
+            let length
+            if (crlf !== -1 && (lf === -1 || crlf < lf)) { index = crlf; length = 4 } else { index = lf; length = 2 }
+            const block = buffer.slice(0, index)
+            const separator = buffer.slice(index, index + length)
+            flushBlock(block, separator)
+            buffer = buffer.slice(index + length)
+          }
+        }
+        buffer += decoder.decode()
+        if (buffer) flushBlock(buffer, '')
+        controller.close()
+      } catch (error) {
+        try { controller.error(error) } catch { /* consumer gone */ }
+      } finally {
+        try { reader.releaseLock() } catch { /* ignore */ }
+      }
+    },
+    cancel(reason) {
+      try { reader.cancel(reason) } catch { /* ignore */ }
+    },
+  })
+  const headers = new Headers(response.headers)
+  headers.delete('content-length')
+  headers.delete('content-encoding')
+  return new Response(stream, { status: response.status, statusText: response.statusText, headers })
+}
+
+function enrichPointsJson(payload) {
+  if (isPlainObject(payload?.usage)) applyPointsCredit(payload.usage)
+  if (isPlainObject(payload) && payload.usage === undefined) {
+    const points = payload.points_consumed
+    if (typeof points === 'number' || (typeof points === 'string' && points.trim() !== '')) {
+      payload.usage = { points_consumed: Number(points), ...(Number.isFinite(Number(points)) ? { credit: Number(points) } : {}) }
+    }
+  }
+  return payload
+}
+
+function authDeadFromEnvelopeText(text) {
+  const payload = safeJsonParse(text)
+  if (!isPlainObject(payload)) return false
+  return payload.code === AUTH_ERROR_CODE || payload.code === 'UNAUTHENTICATED'
+}
+
+function messageFromText(text) {
+  const payload = safeJsonParse(text)
+  if (isPlainObject(payload)) {
+    const candidate = payload.error?.message ?? payload.desc ?? payload.message ?? payload.error
+    if (typeof candidate === 'string' && candidate.trim() !== '') return candidate.trim()
+  }
+  return ''
+}
+
+// 代理自己生成的错误响应（连接失败/续期失败/登录失效）带一个内部标记；
+// 上层 handler 识别后原样返回，不再当成上游正文二次映射。
+const LOCAL_MARK = 'x-loomy-local-error'
+function markLocal(response) {
+  try { response.headers.set(LOCAL_MARK, '1') } catch { /* ignore */ }
+  return response
+}
+function takeLocal(response) {
+  if (!response.headers.get(LOCAL_MARK)) return null
+  const headers = new Headers(response.headers)
+  headers.delete(LOCAL_MARK)
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
+}
+
+function errorFromEnvelopeText(status, text) {
+  const payload = safeJsonParse(text)
+  const envelope = isPlainObject(payload) ? parseLegacyEnvelope(payload) : { ok: true }
+  if (isPlainObject(payload) && !envelope.ok) {
+    if (envelope.code === AUTH_ERROR_CODE) return { signInExpired: true }
+    return { response: providerErrorResponse(status >= 400 ? status : 502, `Loomy 拒绝了请求：${envelope.message || '无错误说明'}（code=${envelope.code}）`, { code: envelope.code }) }
+  }
+  if (status === 402) {
+    const message = (typeof payload?.error?.message === 'string' && payload.error.message) || clipText(text, 240) || 'Loomy 积分不足（HTTP 402）'
+    return { response: providerErrorResponse(402, `Loomy 积分不足或额度受限：${message}`, { code: 'loomy_points', type: 'provider_error' }) }
+  }
+  if (status >= 500) return { response: upstreamFaultResponse(status, clipText(text, 240) || '网关无正文') }
+  if (status === 401 || status === 403) {
+    return { response: authBlockedResponse(status, clipText(text, 240)) }
+  }
+  if (status === 429) {
+    return { response: providerErrorResponse(429, `Loomy 上游限流（HTTP 429）：${clipText(text, 200) || '请稍后重试'}`) }
+  }
+  if (status >= 400) {
+    return { response: providerErrorResponse(status, `Loomy 上游返回 HTTP ${status}：${clipText(text, 300) || '无错误说明'}`) }
+  }
+  if (UPSTREAM_FAULT_TEXT.test(text)) return { response: upstreamFaultResponse(status, clipText(text, 240)) }
+  return { response: providerErrorResponse(502, `Loomy 返回了无法识别的内容（HTTP ${status}）：${clipText(text, 200) || '空'}`) }
+}
+
+// ── 视频请求/任务形状（照抄社区与桌面端实测） ─────────────────────────────
+
+const VIDEO_SIZES = { '720p': '720p', '1280x720': '1280x720', '16:9': '720p', '1080p': '1080p', '1920x1080': '1920x1080' }
+const VIDEO_LIMITED_720P = /(?:^|[^a-z])(?:fast|mini|flash)(?:[^a-z]|$)/i
+const VIDEO_ID = /^video-[A-Za-z0-9_-]{1,180}$/
+const VIDEO_MAX_BYTES = 3 * 1024 * 1024
+
+export function loomyVideoBody(req) {
+  if (!isPlainObject(req)) return { status: 400, message: '视频请求体不是 JSON 对象' }
+  const model = typeof req.model === 'string' ? req.model.trim() : ''
+  if (!model) return { status: 400, message: '视频请求缺少 model' }
+  const refs = Array.isArray(req.reference_images) ? req.reference_images.length : (req.reference_images ? 1 : 0)
+  if (req.last_frame || refs) return { status: 400, message: 'Loomy 的视频只收一张首帧图（input_reference），不收尾帧和参考图' }
+  const asked = req.size == null ? '' : String(req.size).trim()
+  const size = asked ? VIDEO_SIZES[asked.toLowerCase()] : '720p'
+  if (!size) return { status: 400, message: `Loomy 的视频只有 720p（1280x720）和 1080p（1920x1080）两种尺寸，不支持 ${asked}` }
+  if (VIDEO_LIMITED_720P.test(model) && (size === '1080p' || size === '1920x1080')) {
+    return { status: 400, message: `模型 ${model} 最高支持 720p，请改用 720p，或换支持 1080p 的模型` }
+  }
+  const body = { model, size }
+  const prompt = typeof req.prompt === 'string' ? req.prompt.trim() : ''
+  if (prompt) body.prompt = prompt
+  if (req.seconds != null && req.seconds !== '') {
+    const n = Number(req.seconds)
+    if (!Number.isInteger(n) || (n !== -1 && (n < 4 || n > 15))) {
+      return { status: 400, message: `Loomy 的视频时长是 4 到 15 秒的整数，或 -1（由模型决定），不支持 ${String(req.seconds)}` }
+    }
+    body.seconds = n
+  }
+  body.generate_audio = typeof req.generate_audio === 'boolean' ? req.generate_audio : true
+  const first = req.input_reference
+  const url = typeof first === 'string' ? first : first?.image_url?.url ?? first?.image_url ?? first?.url
+  if (first != null && first !== '') {
+    if (typeof url !== 'string' || !/^(data:image\/|https:\/\/)/i.test(url)) {
+      return { status: 400, message: '首帧图要是图片的 data URL 或 https 地址' }
+    }
+    body.frame_images = [{ type: 'image_url', image_url: { url }, frame_type: 'first_frame' }]
+  }
+  if (!body.prompt && !body.frame_images) return { status: 400, message: '视频需要提示词或首帧图' }
+  const json = JSON.stringify(body)
+  if (Buffer.byteLength(json) > VIDEO_MAX_BYTES) return { status: 413, message: '视频请求超过 Loomy 的 3 MiB 上限，请缩小首帧图后再试' }
+  return { json }
+}
+
+export function asOpenAIVideo(task) {
+  const out = { ...task }
+  if (out.object == null) out.object = 'video'
+  const err = isPlainObject(task?.error) ? task.error : null
+  const errorOf = (code, message) => ({ code: String(err?.code ?? err?.type ?? code), message: String(err?.message || message) })
+  switch (task?.status) {
+    case 'acceptance_unknown': out.status = 'in_progress'; break
+    case 'cancelled': out.status = 'failed'; out.error = errorOf('cancelled', 'Loomy 的视频任务已取消'); break
+    case 'expired': out.status = 'failed'; out.error = errorOf('expired', 'Loomy 的视频任务已过期，视频不再保留'); break
+    case 'failed': out.error = errorOf('failed', 'Loomy 没有说明视频为什么失败'); break
+    default: break
+  }
+  if (typeof out.seconds === 'number') out.seconds = String(out.seconds)
+  return out
+}
+
+export function isPublicHttps(href) {
+  let u
+  try { u = new URL(href) } catch { return false }
+  if (u.protocol !== 'https:' || u.username || u.password) return false
+  const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local')) return false
+  const v4 = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(h)
+  if (v4) {
+    const [a, b] = [Number(v4[1]), Number(v4[2])]
+    return !(a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127))
+  }
+  if (h.includes(':')) return !(h === '::1' || h === '::' || /^f[cd]/.test(h) || /^fe[89ab]/.test(h) || h.startsWith('::ffff:'))
+  return true
+}
+
+/**
+ * 创建模型反代 fetch。
+ * @param {object} deps
+ * @param {() => Promise<object>} deps.getAuth
+ * @param {import('./session.mjs').SessionManager} deps.sessions
+ * @param {import('./evidence.mjs').EvidenceManager} [deps.evidence]
+ * @param {typeof fetch} [deps.fetchImpl]
+ */
+export function createModelFetch({
+  getAuth,
+  sessions,
+  evidence = null,
+  fetchImpl = fetch,
+  log = () => {},
+  env = process.env,
+  limiterOptions = {},
+} = {}) {
+  const loneChats = new Map()
+  const promptClean = String(env.LOOMY_DESKTOP_PROMPT_CLEAN ?? '1') !== '0'
+  const envInt = (name, fallback) => {
+    const n = Number(env?.[name])
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback
+  }
+  const limiterSettings = {
+    maxConcurrency: envInt('LOOMY_DESKTOP_MAX_CONCURRENCY', DEFAULT_MAX_CONCURRENCY),
+    ...limiterOptions,
+  }
+  const maxRateRetries = envInt('LOOMY_DESKTOP_MAX_RATE_RETRIES', DEFAULT_MAX_RATE_RETRIES)
+  const maxOverloadRetries = envInt('LOOMY_DESKTOP_MAX_OVERLOAD_RETRIES', DEFAULT_MAX_OVERLOAD_RETRIES)
+  const maxNetworkRetries = envInt('LOOMY_DESKTOP_MAX_NETWORK_RETRIES', DEFAULT_MAX_NETWORK_RETRIES)
+  const maxWaitMs = envInt('LOOMY_DESKTOP_MAX_WAIT_MS', DEFAULT_MAX_RETRY_WAIT_MS)
+  const limiterKeyOf = (auth) => {
+    const who = auth?.userId || auth?.accountId || auth?.phone || ''
+    return who ? `user:${who}` : `token:${sha256Hex(auth?.access || auth?.cookie || 'unknown').slice(0, 16)}`
+  }
+
+  async function currentAuth() {
+    const auth = await Promise.resolve().then(() => getAuth()).catch(() => null)
+    if (!auth || (!auth.access && !auth.cookie && !auth.refresh)) return null
+    return sessions.ensureModelSession(auth, {})
+  }
+
+  /** 发送前组装：限流自适应排队 + 认证 + 证据头 + 429/5xx/网络重试 + 401/100002 续期重放一次。 */
+  async function sendAuthorized({ authRef, url, method, body, purpose, chat = false, headersExtra = {}, accept, signal, label }) {
+    const limiter = getAccountLimiter(limiterKeyOf(authRef), limiterSettings)
+    let auth = authRef
+    let authRetried = 0
+    let rateRetries = 0
+    let overloadRetries = 0
+    let networkRetries = 0
+    let waitedMs = 0
+    const chatId = chat ? chatIdOf(authRef, headersExtra.inboundHeaders, loneChats) : ''
+    const msgId = chat ? randomUuid() : ''
+    const turnId = randomUuid()
+    const requestId = randomUuid()
+
+    for (;;) {
+      if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+      let evidenceHeaders = {}
+      if (evidence) {
+        evidenceHeaders = evidence.headersFor(auth)
+        if (!evidenceHeaders['X-Loomy-Device-Token'] && evidence.kick) evidence.kick(auth)
+      }
+      const headers = modelHeaders({
+        auth,
+        token: auth.access,
+        purpose,
+        evidenceHeaders,
+        chatId,
+        msgId,
+        turnId,
+        requestId,
+        accept,
+        extra: headersExtra.extra,
+      })
+
+      let release
+      try {
+        release = await limiter.acquire(signal)
+      } catch (error) {
+        if (signal?.aborted || error?.name === 'AbortError') throw error
+        return { response: markLocal(providerErrorResponse(502, `Loomy 请求排队失败：${clipErrorDetail(error)}`)) }
+      }
+      let response
+      try {
+        response = await fetchImpl(url, {
+          method,
+          headers,
+          ...(body !== undefined ? { body } : {}),
+          redirect: 'manual',
+          ...(signal ? { signal } : {}),
+        })
+      } catch (error) {
+        release()
+        if (signal?.aborted) throw error
+        networkRetries += 1
+        if (networkRetries > maxNetworkRetries) {
+          return { response: markLocal(providerErrorResponse(502, `连接 Loomy 模型服务失败：${clipErrorDetail(error)}`)) }
+        }
+        const delay = Math.min(300 * 2 ** (networkRetries - 1) + Math.floor(Math.random() * 200), 4000)
+        limiter.pause(delay)
+        waitedMs += delay
+        log?.(`[loomy-desktop] ${label} 网络错误，${delay}ms 后重试（${networkRetries}/${maxNetworkRetries}）：${clipText(error?.message ?? error, 120)}`)
+        continue
+      }
+      release()
+
+      // 分类：429 / 限流信封 / 过载 5xx / 登录失效 / 正常
+      let peek
+      if (response.status === 429) {
+        let text = ''
+        try { text = await response.clone().text() } catch { /* ignore */ }
+        peek = {
+          authDead: false,
+          rateLimit: rateLimitSignalFromText(text) ?? { code: '429', message: clipText(text, 200), retryAfterMs: null },
+        }
+      } else if (response.status === 401) {
+        peek = { authDead: true, rateLimit: null }
+      } else if (isOverloadStatus(response.status)) {
+        peek = { authDead: false, rateLimit: null }
+      } else {
+        peek = await peekJsonSignals(response)
+      }
+
+      if (peek.rateLimit) {
+        try { await response.body?.cancel?.() } catch { /* ignore */ }
+        let retryAfter = retryAfterMsOf(response)
+        if ((retryAfter === null || retryAfter <= 0) && peek.rateLimit.retryAfterMs) retryAfter = peek.rateLimit.retryAfterMs
+        const cooldown = limiter.onRateLimited({ retryAfterMs: retryAfter })
+        rateRetries += 1
+        const nextWait = limiter.nextWaitMs()
+        if (rateRetries > maxRateRetries || waitedMs + nextWait > maxWaitMs) {
+          const remainingMs = Math.max(1000, nextWait)
+          const res = providerErrorResponse(
+            429,
+            `Loomy 上游限流：已重试 ${rateRetries - 1} 次、累计等待 ${Math.round(waitedMs / 1000)} 秒仍受限（${peek.rateLimit.message || '请稍后重试'}）。已按自适应策略降速，稍后自动恢复。`,
+            { code: 'loomy_rate_limited', type: 'provider_error' },
+          )
+          res.headers.set('Retry-After', String(Math.max(1, Math.ceil(remainingMs / 1000))))
+          return { response: markLocal(res) }
+        }
+        waitedMs += nextWait
+        log?.(`[loomy-desktop] ${label} 上游限流（第 ${rateRetries} 次，冷却 ${cooldown}ms）：并发上限 ${limiter.limit}，起步间隔 ${limiter.minIntervalMs}ms`)
+        continue
+      }
+
+      if (isOverloadStatus(response.status)) {
+        const retryAfter = retryAfterMsOf(response)
+        const delay = retryAfter !== null && retryAfter > 0
+          ? Math.min(retryAfter, 30_000)
+          : Math.min(300 * 2 ** overloadRetries + Math.floor(Math.random() * 200), 4000)
+        try { await response.body?.cancel?.() } catch { /* ignore */ }
+        overloadRetries += 1
+        if (overloadRetries > maxOverloadRetries) {
+          return { response: markLocal(upstreamFaultResponse(response.status, `上游过载，已重试 ${overloadRetries - 1} 次`)) }
+        }
+        limiter.pause(delay)
+        waitedMs += delay
+        log?.(`[loomy-desktop] ${label} 上游 HTTP ${response.status}，${delay}ms 后重试（${overloadRetries}/${maxOverloadRetries}）`)
+        continue
+      }
+
+      if (peek.authDead) {
+        try { await response.body?.cancel?.() } catch { /* ignore */ }
+        if (authRetried === 0) {
+          authRetried += 1
+          try {
+            auth = await sessions.ensureModelSession(auth, { force: true, signal })
+          } catch (error) {
+            if (error?.signIn === 'expired') return { response: markLocal(signInExpiredResponse(error.message)) }
+            return { response: markLocal(providerErrorResponse(502, `Loomy 会话续期失败：${clipErrorDetail(error)}`)) }
+          }
+          continue
+        }
+        return { response: markLocal(signInExpiredResponse()) }
+      }
+
+      limiter.onSuccess()
+      return { response, auth }
+    }
+  }
+
+  async function handleChat({ authRef, url, bodyText, signal, inboundHeaders }) {
+    let raw
+    try {
+      raw = JSON.parse(bodyText ?? '')
+    } catch {
+      return providerErrorResponse(400, 'chat 请求体不是 JSON')
+    }
+    if (!isPlainObject(raw)) return providerErrorResponse(400, 'chat 请求体不是 JSON 对象')
+    let cleaned
+    try {
+      cleaned = sanitizeChatBody(raw, { rewrite: promptClean })
+    } catch (error) {
+      return providerErrorResponse(400, clipErrorDetail(error))
+    }
+    const modelId = cleaned.body.model
+    const stream = cleaned.body.stream !== false
+    const base = String(authRef.modelBaseUrl || MODEL_BASE).replace(/\/+$/, '')
+    const payloadText = JSON.stringify(cleaned.body)
+    const requestBytes = Buffer.byteLength(payloadText)
+    if (requestBytes > MODEL_BODY_CAP) return bodyTooLargeResponse(requestBytes)
+    const { response, auth } = await sendAuthorized({
+      authRef,
+      url: `${base}/chat/completions`,
+      method: 'POST',
+      body: payloadText,
+      // 真实桌面端 chat 请求不带 X-Loomy-Request-Purpose（抓包验证）；purpose 只用于图片/视频/标题等。
+      purpose: '',
+      chat: true,
+      accept: stream ? 'text/event-stream' : 'application/json',
+      headersExtra: { inboundHeaders },
+      signal,
+      label: `chat(${clipText(modelId, 40)})`,
+    })
+    const localChat = takeLocal(response)
+    if (localChat) return localChat
+    if (!response.ok) {
+      let text = ''
+      try { text = await response.text() } catch { /* ignore */ }
+      if (response.status === 401 || authDeadFromEnvelopeText(text)) {
+        const why = messageFromText(text)
+        return signInExpiredResponse(why ? `Loomy 登录态已失效：${clipText(why, 160)}` : undefined)
+      }
+      const sizeMapped = mapSizeRefusal(response.status, text, requestBytes)
+      if (sizeMapped) return sizeMapped
+      const mapped = errorFromEnvelopeText(response.status, text)
+      return mapped.signInExpired ? signInExpiredResponse() : mapped.response
+    }
+    const contentType = String(response.headers.get('content-type') ?? '').toLowerCase()
+    if (contentType.includes('text/event-stream')) return streamWithPoints(response)
+    const text = await response.text().catch(() => '')
+    if (authDeadFromEnvelopeText(text)) return signInExpiredResponse()
+    const payload = safeJsonParse(text)
+    if (isPlainObject(payload) && Array.isArray(payload.choices)) {
+      enrichPointsJson(payload)
+      return new Response(JSON.stringify(payload), {
+        status: response.status,
+        headers: { 'content-type': contentType || 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+      })
+    }
+    const mapped = errorFromEnvelopeText(response.status, text)
+    return mapped.signInExpired ? signInExpiredResponse() : mapped.response
+  }
+
+  async function handleImages({ authRef, bodyText, signal }) {
+    const base = String(authRef.modelBaseUrl || MODEL_BASE).replace(/\/+$/, '')
+    const payloadBody = bodyText && bodyText.trim() !== '' ? bodyText : '{}'
+    const requestBytes = Buffer.byteLength(payloadBody)
+    if (requestBytes > MODEL_BODY_CAP) return bodyTooLargeResponse(requestBytes)
+    const { response } = await sendAuthorized({
+      authRef,
+      url: `${base}/images/generations`,
+      method: 'POST',
+      body: payloadBody,
+      purpose: 'image_generate',
+      chat: false,
+      accept: 'application/json',
+      headersExtra: { extra: { 'Content-Type': 'application/json;charset=utf-8' } },
+      signal,
+      label: 'images',
+    })
+    const localImages = takeLocal(response)
+    if (localImages) return localImages
+    const text = await response.text().catch(() => '')
+    if (response.status === 401 || authDeadFromEnvelopeText(text)) return signInExpiredResponse()
+    if (!response.ok) {
+      const sizeMapped = mapSizeRefusal(response.status, text, requestBytes)
+      if (sizeMapped) return sizeMapped
+      const mapped = errorFromEnvelopeText(response.status, text)
+      return mapped.signInExpired ? signInExpiredResponse() : mapped.response
+    }
+    const payload = safeJsonParse(text)
+    const envelope = parseLegacyEnvelope(payload)
+    if (isPlainObject(payload) && payload.code !== undefined && !envelope.ok) {
+      if (envelope.code === AUTH_ERROR_CODE) return signInExpiredResponse()
+      return providerErrorResponse(502, `Loomy 拒绝了图片请求：${envelope.message}（code=${envelope.code}）`)
+    }
+    if (isPlainObject(payload)) enrichPointsJson(payload)
+    return new Response(isPlainObject(payload) ? JSON.stringify(payload) : text, {
+      status: response.status,
+      headers: { 'content-type': response.headers.get('content-type') || 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+    })
+  }
+
+  async function handleVideo({ authRef, method, pathname, bodyText, signal }) {
+    const base = String(authRef.modelBaseUrl || MODEL_BASE).replace(/\/+$/, '')
+    const asked = /\/videos\/([^/]+)(\/content)?$/.exec(pathname)
+    const common = { authRef, signal }
+    if (method === 'POST' && /\/videos$/.test(pathname)) {
+      let req
+      try { req = JSON.parse(bodyText ?? '') } catch { return providerErrorResponse(400, '视频请求体不是 JSON') }
+      const made = loomyVideoBody(req)
+      if (!made.json) return providerErrorResponse(made.status ?? 400, made.message)
+      const { response } = await sendAuthorized({
+        ...common,
+        url: `${base}/videos`,
+        method: 'POST',
+        body: made.json,
+        purpose: 'video_generate',
+        accept: 'application/json',
+        headersExtra: { extra: { 'Content-Type': 'application/json;charset=utf-8', 'Idempotency-Key': randomUuid() } },
+        label: 'video.create',
+      })
+      const local = takeLocal(response)
+      if (local) return local
+      return videoTaskResponse(response, 'create')
+    }
+    if (method === 'GET' && asked) {
+      const id = decodeURIComponent(asked[1])
+      if (!VIDEO_ID.test(id)) return providerErrorResponse(404, `不是 Loomy 的视频任务：${clipText(id, 200)}`)
+      if (asked[2]) {
+        const { response } = await sendAuthorized({
+          ...common,
+          url: `${base}/videos/${encodeURIComponent(id)}/content`,
+          method: 'GET',
+          accept: '*/*',
+          label: 'video.content',
+        })
+        const local = takeLocal(response)
+        if (local) return local
+        return videoContentResponse(response, base, signal, authRef)
+      }
+      const { response } = await sendAuthorized({
+        ...common,
+        url: `${base}/videos/${encodeURIComponent(id)}`,
+        method: 'GET',
+        accept: 'application/json',
+        label: 'video.get',
+      })
+      const localGet = takeLocal(response)
+      if (localGet) return localGet
+      return videoTaskResponse(response, 'get', id)
+    }
+    return providerErrorResponse(404, '视频接口只支持 POST /videos、GET /videos/{id}、GET /videos/{id}/content')
+  }
+
+  async function videoTaskResponse(response, mode, wantId) {
+    const text = await response.text().catch(() => '')
+    if (response.status === 401 || authDeadFromEnvelopeText(text)) return signInExpiredResponse()
+    if (!response.ok) {
+      const mapped = errorFromEnvelopeText(response.status, text)
+      return mapped.signInExpired ? signInExpiredResponse() : mapped.response
+    }
+    const task = safeJsonParse(text)
+    if (isPlainObject(task) && task.code !== undefined && parseLegacyEnvelope(task).ok === false) {
+      return providerErrorResponse(502, `Loomy 拒绝了视频请求：${parseLegacyEnvelope(task).message}`)
+    }
+    if (!isPlainObject(task) || typeof task.id !== 'string' || !VIDEO_ID.test(task.id) || (wantId && task.id !== wantId)) {
+      return providerErrorResponse(502, 'Loomy 视频服务的回答不是视频任务')
+    }
+    return Response.json(asOpenAIVideo(task))
+  }
+
+  async function videoContentResponse(response, base, signal, authRef) {
+    let download = response
+    if ([301, 302, 303, 307, 308].includes(response.status)) {
+      const at = response.headers.get('location') ?? ''
+      let target
+      try { target = new URL(at, `${base}/`).href } catch { target = '' }
+      const gatewayOrigin = (() => { try { return new URL(base).origin } catch { return '' } })()
+      let targetOrigin = ''
+      try { targetOrigin = new URL(target).origin } catch { /* ignore */ }
+      if (!target || (!isPublicHttps(target) && targetOrigin !== gatewayOrigin)) {
+        return providerErrorResponse(502, `Loomy 视频服务给的下载地址不可用：${clipText(at, 200) || '空'}`)
+      }
+      try {
+        download = await fetchImpl(target, { signal, redirect: 'error' })
+      } catch (error) {
+        return providerErrorResponse(502, `视频下载失败：${clipErrorDetail(error)}`)
+      }
+      if (!download.ok) return providerErrorResponse(502, `视频下载失败：HTTP ${download.status}`)
+    } else {
+      if (response.status === 401) return signInExpiredResponse()
+      if (response.status === 403) return authBlockedResponse(403, '')
+      if (!response.ok) {
+        const raw = await response.text().catch(() => '')
+        return providerErrorResponse(response.status, `Loomy 视频服务返回 ${response.status}: ${clipText(raw, 400) || '无错误说明'}`)
+      }
+      if (/json/i.test(response.headers.get('content-type') ?? '')) {
+        const raw = await response.text().catch(() => '')
+        if (authDeadFromEnvelopeText(raw)) return signInExpiredResponse()
+        return providerErrorResponse(502, `Loomy 没有给出视频文件：${clipText(raw, 300) || '空'}`)
+      }
+    }
+    const type = String(download.headers.get('content-type') ?? '')
+    const headers = { 'content-type': type.startsWith('video/') ? type : 'video/mp4' }
+    const length = download.headers.get('content-length')
+    if (length) headers['content-length'] = length
+    return new Response(download.body, { status: 200, headers })
+  }
+
+  async function handleModels({ authRef, signal }) {
+    const catalog = await fetchModelCatalog({ auth: authRef, fetchImpl, signal, log })
+    return Response.json({ object: 'list', data: Object.values(catalog.models).map((m) => ({ id: m.id, object: 'model', owned_by: 'loomy' })) })
+  }
+
+  return async function fetch(input, init = {}) {
+    const incoming = await readIncomingRequest(input, init)
+    const pathname = pathNameOf(incoming.url)
+    let auth
+    try {
+      auth = await currentAuth()
+    } catch (error) {
+      if (error?.signIn === 'expired') return signInExpiredResponse(error.message)
+      return providerErrorResponse(502, `Loomy 会话不可用：${clipErrorDetail(error)}`)
+    }
+    if (!auth) return signInExpiredResponse('请先登录 Loomy Agent')
+    const method = incoming.method
+    const bodyText = incoming.bodyText
+    const signal = incoming.signal
+    const relative = modelPathOf(pathname)
+    if (/chat\/completions$/.test(pathname)) {
+      return handleChat({ authRef: auth, url: incoming.url, bodyText, signal, inboundHeaders: incoming.headers })
+    }
+    if (/images\/generations$/.test(pathname)) {
+      return handleImages({ authRef: auth, bodyText, signal })
+    }
+    if (/\/videos(?:\/[^/]+(?:\/content)?)?$/.test(pathname) || /\/videos$/.test(pathname)) {
+      return handleVideo({ authRef: auth, method, pathname, bodyText, signal })
+    }
+    if (/\/models$/.test(pathname) && method === 'GET') {
+      return handleModels({ authRef: auth, signal })
+    }
+    return providerErrorResponse(404, `Loomy Agent 反代只支持 chat completions、image generations、videos（收到 ${clipText(method + ' ' + relative, 120)}）`)
+  }
+}
+
+export const _internal = {
+  chatIdOf,
+  modelHeaders,
+  modelPathOf,
+  pathNameOf,
+  retryAfterMsOf,
+  rateLimitSignalFromText,
+  peekJsonSignals,
+  bodyTooLargeResponse,
+  mapSizeRefusal,
+  isOverloadStatus,
+  enrichPointsJson,
+  VIDEO_SIZES,
+  VIDEO_ID,
+  VIDEO_MAX_BYTES,
+  MODEL_BODY_CAP,
+}
