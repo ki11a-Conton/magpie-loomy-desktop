@@ -1,6 +1,8 @@
-// 模型目录：线上 /models（token 头）→ /desktop/models（Bearer）→ 内置兜底。
+// 模型目录：与桌面端一致，先 /desktop/models（Chromium session.fetch 风格头 + Bearer，不带 token 头）
+// → 回退 /models（token + Bearer，兼容老会话）→ 内置兜底。
 // 行类型 chat / image / video；chat 模型带 reasoning 档位与倍率。
 import { FALLBACK_CHAT_MODELS, MODEL_BASE, REASONING_EFFORTS } from './constants.mjs'
+import { chromiumHeaders } from './desktop-headers.mjs'
 import { clipText, isPlainObject } from './util.mjs'
 
 const isSafeId = (id) => typeof id === 'string' && id.trim() !== '' && id.length <= 256
@@ -254,27 +256,12 @@ export async function fetchModelCatalog({ auth, fetchImpl = fetch, signal, log =
   if (!token) return { models: fallbackModels(), source: 'fallback' }
   const base = String(auth?.modelBaseUrl || MODEL_BASE).replace(/\/+$/, '')
   const errors = []
+  // 桌面端源码：GET <base>/desktop/models，headers 仅 Accept: application/json + Authorization: Bearer（session.fetch）。
   try {
-    const { response, payload } = await getJson(fetchImpl, `${base}/models`, {
-      Accept: 'application/json',
-      token,
-      Authorization: `Bearer ${token}`,
-    }, signal)
-    if (response.ok) {
-      const models = normalizeGatewayModels(payload)
-      if (hasModels(models)) return { models, source: 'models' }
-      errors.push('/models 返回空目录')
-    } else {
-      errors.push(`/models HTTP ${response.status}`)
-    }
-  } catch (error) {
-    errors.push(`/models ${clipText(error?.message ?? error, 120)}`)
-  }
-  try {
-    const { response, payload } = await getJson(fetchImpl, `${base}/desktop/models`, {
+    const { response, payload } = await getJson(fetchImpl, `${base}/desktop/models`, chromiumHeaders({
       Accept: 'application/json',
       Authorization: `Bearer ${token}`,
-    }, signal)
+    }), signal)
     if (response.ok) {
       const models = normalizeDesktopModels(payload)
       if (hasModels(models)) return { models, source: 'desktop/models' }
@@ -284,6 +271,23 @@ export async function fetchModelCatalog({ auth, fetchImpl = fetch, signal, log =
     }
   } catch (error) {
     errors.push(`/desktop/models ${clipText(error?.message ?? error, 120)}`)
+  }
+  // 回退：OpenAI 风格 /models（部分会话只认 token 头；桌面端不用它，仅作兼容）。
+  try {
+    const { response, payload } = await getJson(fetchImpl, `${base}/models`, chromiumHeaders({
+      Accept: 'application/json',
+      token,
+      Authorization: `Bearer ${token}`,
+    }), signal)
+    if (response.ok) {
+      const models = normalizeGatewayModels(payload)
+      if (hasModels(models)) return { models, source: 'models' }
+      errors.push('/models 返回空目录')
+    } else {
+      errors.push(`/models HTTP ${response.status}`)
+    }
+  } catch (error) {
+    errors.push(`/models ${clipText(error?.message ?? error, 120)}`)
   }
   log(`[loomy-desktop] 模型目录读取失败，使用兜底清单：${errors.join('；')}`)
   return { models: fallbackModels(), source: 'fallback', errors }

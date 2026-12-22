@@ -30,6 +30,7 @@ import {
   upstreamFaultResponse,
 } from './errors.mjs'
 import { getAccountLimiter } from './limiter.mjs'
+import { chromiumHeaders, nodeFetchHeaders } from './desktop-headers.mjs'
 import { sanitizeChatBody } from './prompt-clean.mjs'
 import { resolveDeviceId } from './store.mjs'
 import {
@@ -91,28 +92,33 @@ export function modelHeaders({
   turnId = randomUuid(),
   requestId = randomUuid(),
   stream = false,
-  accept = 'application/json',
+  accept = '*/*',
   extra = {},
 }) {
   const device = resolveDeviceId(auth)
+  // 线上头对齐：模型请求走 Electron 主进程 Node fetch(undici)，wire 头为显式头 + Node 默认头：
+  //   accept: */*  accept-language: *  sec-fetch-mode: cors  user-agent: node  accept-encoding: gzip, deflate
+  // 插件在 Bun 里默认会发 User-Agent: Bun/1.5.0 与不同的 Accept-Encoding，这里显式覆盖。
   const headers = {
-    Accept: accept,
-    'Content-Type': 'application/json',
-    // 真实桌面端抓包：只有 Authorization: Bearer <model-session>，没有额外的 token 头。
-    Authorization: `Bearer ${token}`,
-    'X-Loomy-Client': CLIENT_HEADER,
-    // 真实桌面端抓包：loomy-desktop/2.0.2 + X-Loomy-Kernel: pi/1.4.0 + X-Loomy-Request-Id: <uuid>。
-    'X-Loomy-Kernel': KERNEL_VALUE,
-    'X-Loomy-Request-Id': requestId,
-    ...(device ? { 'X-Loomy-Device-ID': device } : {}),
-    ...(purpose ? { 'X-Loomy-Request-Purpose': purpose } : {}),
-    traceparent: traceparent(),
-    TurnId: turnId,
-    ...(chatId ? { ChatId: chatId } : {}),
-    ...(msgId ? { MsgId: msgId } : {}),
-    ...evidenceHeaders,
-    ...extra,
+    ...nodeFetchHeaders({
+      'Content-Type': 'application/json',
+      // 真实桌面端抓包：只有 Authorization: Bearer <model-session>，没有额外的 token 头。
+      Authorization: `Bearer ${token}`,
+      'X-Loomy-Client': CLIENT_HEADER,
+      // 真实桌面端抓包：loomy-desktop/2.0.2 + X-Loomy-Kernel: pi/1.4.0 + X-Loomy-Request-Id: <uuid>。
+      'X-Loomy-Kernel': KERNEL_VALUE,
+      'X-Loomy-Request-Id': requestId,
+      ...(device ? { 'X-Loomy-Device-ID': device } : {}),
+      ...(purpose ? { 'X-Loomy-Request-Purpose': purpose } : {}),
+      traceparent: traceparent(),
+      TurnId: turnId,
+      ...(chatId ? { ChatId: chatId } : {}),
+      ...(msgId ? { MsgId: msgId } : {}),
+      ...evidenceHeaders,
+      ...extra,
+    }),
   }
+  if (accept && accept !== '*/*') headers.Accept = accept
   return headers
 }
 
@@ -623,7 +629,6 @@ export function createModelFetch({
       // 真实桌面端 chat 请求不带 X-Loomy-Request-Purpose（抓包验证）；purpose 只用于图片/视频/标题等。
       purpose: '',
       chat: true,
-      accept: stream ? 'text/event-stream' : 'application/json',
       headersExtra: { inboundHeaders },
       signal,
       label: `chat(${clipText(modelId, 40)})`,
@@ -670,7 +675,6 @@ export function createModelFetch({
       body: payloadBody,
       purpose: 'image_generate',
       chat: false,
-      accept: 'application/json',
       headersExtra: { extra: { 'Content-Type': 'application/json;charset=utf-8' } },
       signal,
       label: 'images',
@@ -713,7 +717,6 @@ export function createModelFetch({
         method: 'POST',
         body: made.json,
         purpose: 'video_generate',
-        accept: 'application/json',
         headersExtra: { extra: { 'Content-Type': 'application/json;charset=utf-8', 'Idempotency-Key': randomUuid() } },
         label: 'video.create',
       })
@@ -740,7 +743,6 @@ export function createModelFetch({
         ...common,
         url: `${base}/videos/${encodeURIComponent(id)}`,
         method: 'GET',
-        accept: 'application/json',
         label: 'video.get',
       })
       const localGet = takeLocal(response)
@@ -780,7 +782,7 @@ export function createModelFetch({
         return providerErrorResponse(502, `Loomy 视频服务给的下载地址不可用：${clipText(at, 200) || '空'}`)
       }
       try {
-        download = await fetchImpl(target, { signal, redirect: 'error' })
+        download = await fetchImpl(target, { signal, redirect: 'error', headers: chromiumHeaders() })
       } catch (error) {
         return providerErrorResponse(502, `视频下载失败：${clipErrorDetail(error)}`)
       }

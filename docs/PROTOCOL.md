@@ -16,13 +16,18 @@
 
 - 授权页：`https://loomy.xunfei.cn/auth/desktop/authorize?request_id=…`（PKCE；回调 `loomy-desktop://auth/callback?code=…`）。
 - `POST /api/auth/desktop/requests` → 授权 URL；`POST /api/auth/desktop/token`（code + request_id + verifier + state）→ `Set-Cookie: loomy_web_session`。
+  - `desktop/requests` 的桌面端候选请求体：`{clientId, redirectUri, state, codeChallenge, codeChallengeMethod:"S256", deviceEvidence:{version:1}}`，
+    优先加 `deviceId`（`desktop-machine-<sha256("loomy-device:"+MachineGuid)[:32]>`，Windows 取自 `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid`），
+    并可能带 `installationAttribution.channel/visitedId`；服务端 400 `INVALID_REQUEST` 时依次回退（带 deviceId → 不带 → 不带 deviceEvidence）。
+  - `desktop/token` body：`{requestId, code, codeVerifier, clientId, redirectUri}`。
+  - 登录请求走 `session.fetch`（Chromium 头）：`Accept: application/json`、`Content-Type: application/json`、`X-Loomy-Client: loomy-desktop/2.0.2`（无 Origin）。
 - 登录态交换：`GET /api/workspace/auth/me`（userId / phone 等）→ `POST /api/workspace/auth/model-session` →
   `{session, baseUrl, expiresAt, deviceId?}`。session 约 32 字符，有效期约 14 天；临近过期/401/业务码 `100002` 时用 Cookie 重换。
 - 三种登录方式（浏览器自动捕捉 / 粘贴回调令牌 / 粘贴 Cookie）最终等价于同一套 `loomy_web_session` + `model-session`。
 
 ## 3. 模型目录
 
-- `GET /api/v1/models`（token + Bearer）→ 失败回退 `GET /api/v1/desktop/models`（Bearer）→ 仍失败用内置兜底列表。
+- 与桌面端一致：先 `GET /api/v1/desktop/models`（`Accept: application/json` + Bearer，Chromium 头）→ 失败回退 `GET /api/v1/models`（token + Bearer）→ 仍失败用内置兜底列表。
 - 真实行包含 `type`、`protocol`、`context_length`、`max_output_tokens`、`reasoning_efforts`、`default_reasoning_effort`、
   `capabilities.{reasoning,vision,function_calling,streaming,input_modalities,output_modalities}`。
 - **分类以 `capabilities.output_modalities` 为准**：含 `text` → chat、含 `image` → image、含 `video` → video；线上有些 Seedance 视频模型的 `type` 写成 `chat`。
@@ -45,10 +50,26 @@
 真实桌面端 chat body 字段：`model, messages, stream, stream_options:{include_usage:true}, store:false, max_completion_tokens, tools, loomy_auto`。
 其中 `loomy_auto: {user_text, prev_user_text, attachments}` 只用于 `model:auto`。
 
+### 4.1 线上头（wire-level）实测（2026-12-22）
+
+桌面端使用两套网络栈：
+
+| 类别 | 网络栈 | wire 默认头（显式头之外） |
+|---|---|---|
+| 模型推理（`loomyad…/chat/completions`、images、videos） | Electron 主进程 Node fetch（undici 7.21 / Node 24.14） | `accept: */*`、`accept-language: *`、`sec-fetch-mode: cors`、`user-agent: node`、`accept-encoding: gzip, deflate` |
+| 工作区 / 登录 / 模型目录 / 设备证据 | Electron `session.fetch`（Chromium 144） | `Sec-Fetch-Site: none`、`Sec-Fetch-Mode: no-cors`、`Sec-Fetch-Dest: empty`、`User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Loomy/2.0.2 Chrome/144.0.7559.236 Electron/40.8.2 Safari/537.36`、`Accept-Encoding: gzip, deflate, br, zstd`、`Accept-Language: zh-CN` |
+
+- 工作区请求（`GT` 客户端）：`X-Loomy-Client` + Cookie；POST 带 `Origin: https://loomy.xunfei.cn`；不带 Accept（由 Chromium 默认）；
+  只有 `points/daily-check-in` 等奖励路径（`points/(first-login|daily-check-in|activation|redemption-codes/redeem)`、`onboarding/tasks/complete`、`pet-work/rewards`）才附 `X-Loomy-Device-Token` + `X-Loomy-Risk-Authorized`（`headersForGrant`），其余 POST 会删掉 `X-Loomy-Reward-Verification`。
+- 登录 POST 没有 Origin；模型请求**没有** `Accept: text/event-stream`（用默认 `*/*`）。
+- 插件在 Bun（`User-Agent: Bun/1.5.0`、`Accept-Encoding: gzip, deflate, br, zstd`、无 `Accept-Language`/`Sec-Fetch-*`）下显式设置上面的头（`src/desktop-headers.mjs`）。
+- 残余差异：Bun 的 TLS（BoringSSL）与 Node（OpenSSL）/Chromium 不同（JA3：Node `d67b0948…`、Bun `1523504b…`）；Bun fetch 会按名称排序请求头；`traceparent` native mark 无法在 Loomy 进程外生成。
+
 插件实现：
 
 - 请求头：上述头逐个对齐；`ChatId` 由 magpie 会话 ID（`x-magpie-loomy-session` 等）与账号哈希成 UUID，`MsgId`/`TurnId`/`X-Loomy-Request-Id` 每次逻辑请求生成（重试复用）。
-- 请求体：白名单保留 `model, messages, stream, max_tokens, max_completion_tokens(归一为 max_tokens), temperature, top_p, stop, tools, tool_choice, reasoning_effort, response_format, seed, presence_penalty, frequency_penalty, parallel_tool_calls, user, stream_options, store, loomy_auto`。
+- 请求体：白名单保留 `model, messages, stream, max_completion_tokens, max_tokens, temperature, top_p, stop, tools, tool_choice, reasoning_effort, response_format, seed, presence_penalty, frequency_penalty, parallel_tool_calls, user, stream_options, store, loomy_auto`。
+  - `max_tokens` 统一归一成 `max_completion_tokens`（与桌面端一致），不再发送 `max_tokens`。
   - 流式默认 `stream_options:{include_usage:true}`；统一 `store:false`；`model:auto` 时自动从消息生成 `loomy_auto`。
   - 系统消息里的第三方编码代理身份句和品牌名会被中性化（`LOOMY_DESKTOP_PROMPT_CLEAN=0` 可关闭）；所有消息去零宽/控制字符；空 `tools` 删除；用户正文与工具调用不改写。
 - `traceparent` 的 native mark：真实桌面端 `parent-id = 随机 8 位 + mark 8 位`，`mark = native.mark(minute, method, path, sha256(body[:65536])[:32], random8, sha256(session))`；

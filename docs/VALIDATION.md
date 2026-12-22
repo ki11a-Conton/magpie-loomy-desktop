@@ -7,7 +7,7 @@
 
 ```powershell
 bun test
-# 54 pass / 0 fail / 305 expect() calls，2 个测试文件（index.test.mjs + limiter.test.mjs）
+# 61 pass / 0 fail / 384 expect() calls，3 个测试文件（index.test.mjs + limiter.test.mjs + headers.test.mjs）
 ```
 
 覆盖：插件形状/`config`、提示词清洗（身份句/品牌名/零宽/白名单/tools/auto `loomy_auto`）、桌面登录协议（PKCE/回调/换 Cookie）、积分摘要与三个窗口、
@@ -73,9 +73,42 @@ capabilities 形态、video/image 分类）、反代（chat SSE + `points_consum
 - 消耗：daily 4960 → 4876（84 积分，确认经过真实 Loomy 上游）。
 - 说明：这是参考库封闭集合的统计排序，**不是模型身份的确定性证明**；服务端额外量化/微调等黑盒无法排除。
 
-## 6. 未验证 / 已知限制
+## 6. 线上头 / 字段级对齐升级（2026-12-22）
+
+用真实桌面端与本地回显服务器实测了两种网络栈的实际 wire 头：
+
+- **模型请求**（主进程 Node fetch / undici 7.21）：显式头之外追加 `accept: */*`、`accept-language: *`、`sec-fetch-mode: cors`、`user-agent: node`、`accept-encoding: gzip, deflate`（HTTP/1.1，显式头保留原始大小写/顺序）。
+- **工作区 / 登录 / 模型目录 / 设备证据**（Electron `session.fetch` / Chromium 144）：`Sec-Fetch-Site: none`、`Sec-Fetch-Mode: no-cors`、`Sec-Fetch-Dest: empty`、
+  `User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Loomy/2.0.2 Chrome/144.0.7559.236 Electron/40.8.2 Safari/537.36`、
+  `Accept-Encoding: gzip, deflate, br, zstd`、`Accept-Language: zh-CN`；不显式传 Accept 时没有 `accept` 头；`session.fetch` POST 不自动加 Origin（工作区客户端 `GT` 自己加 `Origin`；登录不加）。
+- 真实抓到的 unread-count 请求验证了同一组 Chromium 头与 Cookie（仅 `loomy_web_session`，长度吻合）。
+
+据此升级（`src/desktop-headers.mjs`、`src/machine-id.mjs` + 各客户端）：
+
+- 模型请求显式发送 Node/undici 默认头（覆盖 Bun 默认的 `User-Agent: Bun/1.5.0`、`Accept-Encoding` 与缺失的 `Accept-Language`/`Sec-Fetch-Mode`），Accept 改回 `*/*`（不再发 `text/event-stream`/`application/json`）。
+- 工作区 / 登录 / 模型目录 / 设备证据发送 Chromium 风格的 Loomy UA 与默认头（Bun 默认 UA 不再暴露）。
+- 模型目录改为先 `/api/v1/desktop/models`（`Accept: application/json` + Bearer，不带 token 头）→ 回退 `/models`。
+- chat body 的 `max_tokens` 归一成 `max_completion_tokens`（桌面端字段），不再发 `max_tokens`。
+- 登录 `/api/auth/desktop/requests` 优先带机器设备 ID（`desktop-machine-<sha256("loomy-device:"+MachineGuid)[:32]>`，与桌面端同算法；`LOOMY_MACHINE_ID_DISABLED=true` 可关），400 `INVALID_REQUEST` 时按 带 deviceId → 不带 → 不带 deviceEvidence 回退。
+- 视频内容重定向下载、网关侧余额兜底也补上相应的 UA 默认头。
+
+真实账号复测（2026-12-22）：
+
+- `buildAuthFromCookie`（Chromium 头）成功；`points-summary` 正常（当日 daily 5000，已签到）。
+- `GET /desktop/models`（仅 Bearer + Chromium 头）成功，`source: desktop/models`，12 个模型。
+- `startDesktopLogin` 带机器设备 ID 成功（`deviceIdUsed: true`，requestId 43 字符，authorizeUrl 正确）。
+- 真实 chat（`spark-x2.6` 流式）：200，SSE `[DONE]` + usage；实际发出头为 `accept: */*`、`accept-encoding: gzip, deflate`、`accept-language: *`、`sec-fetch-mode: cors`、`user-agent: node`、`x-loomy-client: loomy-desktop/2.0.2`、`x-loomy-kernel: pi/1.4.0`、`x-loomy-request-id`、`x-loomy-device-id`、`traceparent`、ChatId/TurnId/MsgId；body 含 `max_completion_tokens: 64`、`stream_options:{include_usage:true}`、`store:false`，无 `max_tokens`；回复「你好」，扣 1 积分（daily 5000→4999）。
+- 在 Bun 1.5.0 运行时复测（不消耗积分）：`/desktop/models` 12 个、积分、login `deviceIdUsed=true`、`modelHeaders` 上表头齐全。
+
+**残余差异（无法在 Bun 插件内消除）**：TLS 指纹不同——实测 JA3：Node `d67b094811e5145139d7cea5f014309f`（JA4 `t13d5212h1_b262b3658495_8e6e362c5eac`）、Bun `1523504b38f0fae0d881d4b6554aac1b`（JA4 `t13d1713h1_5b57614c22b0_cede769a2fb3`），均 HTTP/1.1；Bun fetch 会按名称排序请求头。
+桌面端自身也同时用 Node 与 Chromium 两套 TLS 栈，所以服务器无法要求单一 JA3，但 Bun 的 TLS 指纹仍是可识别的差异。
+
+## 7. 未验证 / 已知限制
 
 - 真实 429 的触发阈值与形态；真实图片/视频生成；未签到当天的真实签到与真实极验；设备证据同意后的完整采集/静默续期；
-- traceparent native mark；设备 token 复用；工作区接口（auth/me、model-session、/desktop/models、points）的真实请求头抓包；
-- 浏览器登录方式 A/B 的完整真实交互（CDP 启动/读 Cookie/setCookie、状态页、回调等待与取消已单独验证）；
-- Anthropic `/messages` 协议转译、`/images/edits`；极验/风控长期行为与封号风险。
+- traceparent native mark；设备 token 复用；
+- TLS / HTTP2 指纹（Bun 与 Node/Chromium 不同，见 §6）；请求头顺序/大小写（Bun 排序）；
+- 登录安装归因字段 `installationAttribution.channel/visitedId` 未复刻（机器设备 ID 已对齐）；
+- 工作区/登录的完整真实桌面端请求头抓包（已抓到 unread-count 与本地 session.fetch 回显；`/desktop/models`、登录、chat 的真实请求体/头已通过真实账号验证）
+- chat body 未注入桌面端 harness 的 `<turn_context>` 用户消息（外部 agent 的提示词/工具集本来就与桌面端不同）；
+- 浏览器登录方式 A/B 的完整真实交互；Anthropic `/messages` 协议转译、`/images/edits`；极验/风控长期行为与封号风险。

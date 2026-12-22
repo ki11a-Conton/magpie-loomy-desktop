@@ -14,6 +14,11 @@ export const CLIENT_VERSION = '2.0.2'
 // 独立 Node/Bun 下 hasMark() 为 false，因此插件无法生成 traceparent 的 native mark（不伪造）。
 export const CLIENT_HEADER = 'loomy-desktop/2.0.2'
 export const KERNEL_VALUE = 'pi/1.4.0'
+// 真实桌面端 2.0.2（Electron 40.8.2 / Chrome 144.0.7559.236）在 Electron session.fetch 上发出的 UA：
+//   Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Loomy/2.0.2 Chrome/144.0.7559.236 Electron/40.8.2 Safari/537.36
+// 模型推理请求（主进程 Node fetch）的 UA 则是 `node`；工作区/登录/目录/证据走 Chromium session.fetch。
+export const DESKTOP_CHROMIUM_VERSION = '144.0.7559.236'
+export const DESKTOP_ELECTRON_VERSION = '40.8.2'
 
 export const REDIRECT_URI = 'loomy-desktop://auth/callback'
 export const AUTH_PAGE_PATH = '/auth/desktop/authorize'

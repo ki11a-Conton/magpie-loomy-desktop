@@ -168,7 +168,9 @@ describe('prompt cleaning', () => {
     }
     const { body, stats } = sanitizeChatBody(raw)
     expect(body.model).toBe('spark-x')
-    expect(body.max_tokens).toBe(1234)
+    // 真实桌面端用 max_completion_tokens；插件把 max_tokens 归一成它，且不再发 max_tokens。
+    expect(body.max_completion_tokens).toBe(1234)
+    expect(body.max_tokens).toBeUndefined()
     expect(body.messages[0].content.startsWith('You are a helpful assistant')).toBe(true)
     // 用户正文不改写（只去掉零宽）
     expect(body.messages[1].content).toContain('You are Claude Code are you?')
@@ -346,11 +348,13 @@ describe('desktop login protocol', () => {
 
 describe('points display', () => {
   test('normalizes summary and builds daily / permanent / total windows', () => {
+    const today = beijingDateString()
+    const resetsAt = new Date(Date.now() + 3600_000).toISOString()
     const summary = normalizeSummary({
       permanent: 12000,
       daily: 800,
       available: 12800,
-      dailyCheckIn: { status: 'claimed', amount: 500, businessDate: '2026-12-21', resetsAt: '2026-12-21T16:00:00.000Z' },
+      dailyCheckIn: { status: 'claimed', amount: 500, businessDate: today, resetsAt },
     })
     expect(summary.total).toBe(12800)
     expect(summary.dailyCheckIn.status).toBe('claimed')
@@ -360,7 +364,7 @@ describe('points display', () => {
     expect(usage.windows.every((w) => w.aside === true)).toBe(true)
     expect(usage.windows[0].balanceText).toContain('今日已签到')
     expect(usage.windows[0].display).toBeUndefined()
-    expect(usage.windows[0].resetsAt).toBe('2026-12-21T16:00:00.000Z')
+    expect(usage.windows[0].resetsAt).toBe(resetsAt)
     expect(usage.actions[0].id).toBe('loomy-checkin')
   })
 
@@ -705,20 +709,38 @@ describe('model catalog', () => {
     expect(models['m-free'].free).toBe(true)
   })
 
-  test('fetchModelCatalog calls /models with token and Bearer, and falls back offline', async () => {
+  test('fetchModelCatalog prefers /desktop/models (Bearer only, Chromium headers), falls back to /models then offline', async () => {
     const seen = []
     const fetchImpl = async (url, init) => {
       seen.push({ url, headers: new Headers(init.headers) })
-      if (url.endsWith('/models')) {
-        return jsonResponse({ data: [{ id: 'spark-x', name: 'Spark-X2.5 (x0.1)', type: 'chat' }] })
+      if (url.endsWith('/desktop/models')) {
+        return jsonResponse({ data: [{ id: 'spark-x', name: 'Spark-X2.5 (x0.1)', output_types: ['text'], input_types: ['text'] }] })
       }
-      throw new Error('should not hit desktop/models')
+      throw new Error('should not hit /models')
     }
     const ok = await fetchModelCatalog({ auth: baseAuth(), fetchImpl })
-    expect(ok.source).toBe('models')
+    expect(ok.source).toBe('desktop/models')
     expect(Object.keys(ok.models)).toEqual(['spark-x'])
-    expect(seen[0].headers.get('token')).toBe('tok-1')
+    // 桌面端：/desktop/models 只发 Accept + Bearer（不带 token 头），走 Chromium 风格头。
+    expect(seen[0].headers.get('token')).toBeNull()
     expect(seen[0].headers.get('authorization')).toBe('Bearer tok-1')
+    expect(seen[0].headers.get('accept')).toBe('application/json')
+    expect(seen[0].headers.get('user-agent')).toContain('Loomy/2.0.2')
+    expect(seen[0].headers.get('sec-fetch-mode')).toBe('no-cors')
+
+    const seen2 = []
+    const fetchImpl2 = async (url, init) => {
+      seen2.push({ url, headers: new Headers(init.headers) })
+      if (url.endsWith('/desktop/models')) return jsonResponse({ error: 'nope' }, { status: 500 })
+      if (url.endsWith('/models')) return jsonResponse({ data: [{ id: 'spark-x', name: 'Spark-X2.5 (x0.1)', type: 'chat' }] })
+      throw new Error('unexpected')
+    }
+    const ok2 = await fetchModelCatalog({ auth: baseAuth(), fetchImpl: fetchImpl2 })
+    expect(ok2.source).toBe('models')
+    expect(seen2.map((s) => s.url.endsWith('/desktop/models') ? 'desktop' : 'models')).toEqual(['desktop', 'models'])
+    expect(seen2[1].headers.get('token')).toBe('tok-1')
+    expect(seen2[1].headers.get('authorization')).toBe('Bearer tok-1')
+
     const offline = await fetchModelCatalog({ auth: baseAuth(), fetchImpl: async () => { throw new Error('offline') }, log: () => {} })
     expect(offline.source).toBe('fallback')
     expect(Object.keys(offline.models).length).toBeGreaterThan(0)

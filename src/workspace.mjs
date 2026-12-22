@@ -9,6 +9,8 @@ import {
   REWARD_VERIFICATION_HEADER,
 } from './constants.mjs'
 import { LoomyApiError, parseWorkspaceEnvelope } from './errors.mjs'
+import { chromiumHeaders } from './desktop-headers.mjs'
+import { readMachineDeviceId as readMachineDeviceIdImpl } from './machine-id.mjs'
 import { clipText, isPlainObject, parseRetryAfterMs, randomToken, sha256Base64url, sleep } from './util.mjs'
 
 const DEFAULT_TIMEOUT_MS = 30_000
@@ -65,14 +67,16 @@ export class WorkspaceClient {
   async request(path, { method = 'GET', body, headers = {}, signal, origin = true, timeoutMs = this.timeoutMs } = {}) {
     const url = `${this.baseUrl}/api/workspace/${String(path).replace(/^\/+/, '')}`
     const verb = String(method).toUpperCase()
-    const finalHeaders = {
+    // 桌面端工作区请求走 Electron session.fetch(Chromium)：wire 头带 Loomy 的 Chromium UA、zh-CN、
+    // Sec-Fetch-Site: none / Sec-Fetch-Mode: no-cors / Sec-Fetch-Dest: empty 与 br,zstd 的 Accept-Encoding。
+    const finalHeaders = chromiumHeaders({
       Accept: 'application/json',
       ...(this.clientHeader ? { 'X-Loomy-Client': this.clientHeader } : {}),
       ...(this.cookie ? { Cookie: this.cookie } : {}),
       ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       ...(verb !== 'GET' && verb !== 'HEAD' && origin ? { Origin: new URL(this.baseUrl).origin } : {}),
       ...headers,
-    }
+    })
     // 只读请求（GET/HEAD）在上游 429/5xx/网络错误时重试；POST 不自动重试（避免重复副作用）。
     const canRetry = verb === 'GET' || verb === 'HEAD'
     const maxAttempts = canRetry ? 3 : 1
@@ -241,11 +245,26 @@ export function createPkce() {
   return { verifier, state, codeChallenge }
 }
 
-/** POST /api/auth/desktop/requests → {requestId, authorizeUrl, expiresIn} */
-export async function startDesktopLogin({ workspaceBase = WORKSPACE_BASE, fetchImpl = fetch, clientHeader = CLIENT_HEADER, signal } = {}) {
+/**
+ * POST /api/auth/desktop/requests → {requestId, authorizeUrl, expiresIn}
+ * 桌面端会优先带 machineDeviceId（desktop-machine-<sha256("loomy-device:"+MachineGuid)[:32]>）；
+ * 服务端回 400 INVALID_REQUEST 时依次回退：带 deviceId → 不带 → 不带 deviceEvidence。
+ */
+export async function startDesktopLogin({
+  workspaceBase = WORKSPACE_BASE,
+  fetchImpl = fetch,
+  clientHeader = CLIENT_HEADER,
+  signal,
+  deviceId,
+  readMachineDeviceId = readMachineDeviceIdImpl,
+} = {}) {
   const base = String(workspaceBase).replace(/\/+$/, '')
   const pkce = createPkce()
-  const body = {
+  let machineId = typeof deviceId === 'string' ? deviceId.trim() : ''
+  if (!machineId && typeof readMachineDeviceId === 'function') {
+    try { machineId = String(await readMachineDeviceId() || '').trim() } catch { machineId = '' }
+  }
+  const baseBody = {
     clientId: CLIENT_ID,
     redirectUri: REDIRECT_URI,
     state: pkce.state,
@@ -253,26 +272,43 @@ export async function startDesktopLogin({ workspaceBase = WORKSPACE_BASE, fetchI
     codeChallengeMethod: 'S256',
     deviceEvidence: { version: 1 },
   }
-  const response = await fetchImpl(`${base}/api/auth/desktop/requests`, {
-    method: 'POST',
-    headers: {
-      Accept: 'application/json',
-      'Content-Type': 'application/json',
-      ...(clientHeader ? { 'X-Loomy-Client': clientHeader } : {}),
-    },
-    body: JSON.stringify(body),
-    credentials: 'omit',
-    redirect: 'error',
-    ...(signal ? { signal } : {}),
+  const { deviceEvidence: _evidence, ...withoutEvidence } = baseBody
+  const candidates = []
+  if (machineId) candidates.push({ ...baseBody, deviceId: machineId })
+  candidates.push(baseBody, withoutEvidence)
+  const headers = chromiumHeaders({
+    Accept: 'application/json',
+    'Content-Type': 'application/json',
+    ...(clientHeader ? { 'X-Loomy-Client': clientHeader } : {}),
   })
-  const text = await response.text().catch(() => '')
+  let response
   let payload
-  try {
-    payload = JSON.parse(text)
-  } catch {
-    throw new LoomyApiError(`Loomy 登录请求返回非 JSON（HTTP ${response.status}）`, { status: response.status })
+  let data
+  for (let i = 0; i < candidates.length; i++) {
+    response = await fetchImpl(`${base}/api/auth/desktop/requests`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(candidates[i]),
+      credentials: 'omit',
+      redirect: 'error',
+      ...(signal ? { signal } : {}),
+    })
+    const text = await response.text().catch(() => '')
+    try {
+      payload = JSON.parse(text)
+    } catch {
+      throw new LoomyApiError(`Loomy 登录请求返回非 JSON（HTTP ${response.status}）`, { status: response.status })
+    }
+    try {
+      data = parseWorkspaceEnvelope(payload, response.status).data
+      break
+    } catch (error) {
+      const code = error?.code || payload?.code
+      const invalid = response.status === 400 && (code === 'INVALID_REQUEST' || code === 'INVALID_PARAM')
+      if (invalid && i < candidates.length - 1) continue
+      throw error
+    }
   }
-  const data = parseWorkspaceEnvelope(payload, response.status).data
   const requestId = typeof data?.requestId === 'string' ? data.requestId : ''
   const authorizeUrl = typeof data?.authorizeUrl === 'string' ? data.authorizeUrl : ''
   const expiresIn = Number(data?.expiresIn)
@@ -289,7 +325,7 @@ export async function startDesktopLogin({ workspaceBase = WORKSPACE_BASE, fetchI
   if (parsedUrl.origin !== expected.origin || parsedUrl.pathname !== `${expected.pathname.replace(/\/+$/, '')}/auth/desktop/authorize`) {
     throw new LoomyApiError('Loomy 登录请求响应里的 authorizeUrl 域名/路径不符', { status: response.status, payload })
   }
-  return { requestId, authorizeUrl: parsedUrl.href, expiresIn, ...pkce }
+  return { requestId, authorizeUrl: parsedUrl.href, expiresIn, ...pkce, deviceIdUsed: Boolean(machineId) }
 }
 
 /** 解析用户粘贴的登录令牌（loomy-desktop://auth/callback?... 或其中片段）。 */
@@ -324,11 +360,11 @@ export async function exchangeDesktopLogin({ workspaceBase = WORKSPACE_BASE, req
   const base = String(workspaceBase).replace(/\/+$/, '')
   const response = await fetchImpl(`${base}/api/auth/desktop/token`, {
     method: 'POST',
-    headers: {
+    headers: chromiumHeaders({
       Accept: 'application/json',
       'Content-Type': 'application/json',
       ...(clientHeader ? { 'X-Loomy-Client': clientHeader } : {}),
-    },
+    }),
     body: JSON.stringify({ requestId, code, codeVerifier: verifier, clientId: CLIENT_ID, redirectUri: REDIRECT_URI }),
     credentials: 'omit',
     redirect: 'error',

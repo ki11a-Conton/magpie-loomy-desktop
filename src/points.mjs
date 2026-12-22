@@ -8,6 +8,7 @@ import {
   WORKSPACE_BASE,
 } from './constants.mjs'
 import { LoomyApiError, rewardChallengeFrom } from './errors.mjs'
+import { nodeFetchHeaders } from './desktop-headers.mjs'
 import { GeetestServer } from './geetest-server.mjs'
 import { openInDefaultBrowser } from './local-server.mjs'
 import { beijingDateString, clipText, isPlainObject, nextBeijingMidnightIso } from './util.mjs'
@@ -179,7 +180,8 @@ export async function fetchGatewayBalances({ auth, fetchImpl = fetch, signal } =
   signals.push(AbortSignal.timeout(20_000))
   const response = await fetchImpl(url, {
     method: 'GET',
-    headers: { Accept: 'application/json', token, Authorization: `Bearer ${token}` },
+    // 网关侧余额接口（桌面端不用，仅兜底）；模型网关请求走 Node fetch，默认头对齐 Node/undici。
+    headers: { ...nodeFetchHeaders({ Accept: 'application/json', token, Authorization: `Bearer ${token}` }) },
     redirect: 'error',
     signal: signals.length === 1 ? signals[0] : AbortSignal.any(signals),
   })

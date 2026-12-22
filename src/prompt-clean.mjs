@@ -252,12 +252,14 @@ export function sanitizeChatBody(body, { modelId, rewrite = true } = {}) {
   }
   if (typeof modelId === 'string' && modelId !== '') out.model = modelId
   else if (typeof out.model !== 'string' || out.model === '') throw new Error('chat 请求体缺少 model')
-  if (out.max_tokens === undefined && out.max_completion_tokens !== undefined) out.max_tokens = out.max_completion_tokens
-  delete out.max_completion_tokens
-  if (out.max_tokens !== undefined) {
-    const n = Number(out.max_tokens)
-    if (Number.isSafeInteger(n) && n > 0) out.max_tokens = n
-    else delete out.max_tokens
+  // 真实桌面端抓包：chat body 用的是 max_completion_tokens（不是 max_tokens）。
+  // 客户端发 max_tokens 时也归一成 max_completion_tokens 再发给 Loomy，减少字段级指纹差异。
+  if (out.max_completion_tokens === undefined && out.max_tokens !== undefined) out.max_completion_tokens = out.max_tokens
+  delete out.max_tokens
+  if (out.max_completion_tokens !== undefined) {
+    const n = Number(out.max_completion_tokens)
+    if (Number.isSafeInteger(n) && n > 0) out.max_completion_tokens = n
+    else delete out.max_completion_tokens
   }
   if (out.tools !== undefined) {
     const tools = cleanTools(out.tools, stats)
