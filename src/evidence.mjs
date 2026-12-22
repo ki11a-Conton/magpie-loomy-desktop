@@ -12,6 +12,7 @@ import { WORKSPACE_BASE } from './constants.mjs'
 import { chromiumHeaders } from './desktop-headers.mjs'
 import { openHeadlessEvidenceWindow } from './evidence-window.mjs'
 import { openInDefaultBrowser } from './local-server.mjs'
+import { getSpoofEvidenceHeaders, isSpoofEnabled, injectSpoofDeviceToken, prepareEvidenceProfileDir, spoofIdentityTag, spoofUserAgent } from './spoof.mjs'
 
 export const CONSENT_VERSION = 'tencent-h5-20261125-v2'
 export const SDK_VERSIONS = [
@@ -133,6 +134,9 @@ export class EvidenceManager {
           signal: opts.signal,
           onError: opts.onError,
           env,
+          ...(opts.profileDir ? { profileDir: opts.profileDir } : {}),
+          ...(opts.userAgent ? { userAgent: opts.userAgent } : {}),
+          ...(opts.keepProfile ? { keepProfile: true } : {}),
           ...browserOptions,
         })
     }
@@ -183,7 +187,8 @@ export class EvidenceManager {
   identity(auth) {
     const c = this.context(auth)
     if (!c.userId || c.busy) throw new Error('请先登录再更新设备资料')
-    return `${this.baseFor(auth)}:${c.userId}:${c.generation}:${CONSENT_VERSION}:${SDK_VERSIONS[0]}`
+    const spoofTag = spoofIdentityTag(auth)
+    return `${this.baseFor(auth)}:${c.userId}:${c.generation}:${CONSENT_VERSION}:${SDK_VERSIONS[0]}${spoofTag ? `:${spoofTag}` : ''}`
   }
 
   currentBlock(auth) {
@@ -220,7 +225,7 @@ export class EvidenceManager {
   // ── 缓存 / TTL ─────────────────────────────────────────────────────────
   headers(auth) {
     const t = this.cache
-    if (!t) return {}
+    if (!t) return getSpoofEvidenceHeaders(auth)
     let ident = ''
     try { ident = this.identity(auth) } catch { ident = '' }
     const n = this.monotonic()
@@ -229,7 +234,7 @@ export class EvidenceManager {
     if (ident !== t.identity || n >= t.deadline || s < 0 || Math.abs(i - t.receivedWall - s) > 5_000) {
       this.cache = null
       this.publish('expired', auth)
-      return {}
+      return getSpoofEvidenceHeaders(auth)
     }
     return { 'X-Loomy-Device-Token': t.token, 'X-Loomy-Risk-Authorized': 'true' }
   }
@@ -425,9 +430,13 @@ export class EvidenceManager {
         p.requestId = created?.requestId
         const openUrl = validateEvidenceUrl(created?.openUrl, this.baseFor(auth), p.requestId)
         if (silent) {
+          const spoofDir = prepareEvidenceProfileDir(auth)
+          const spoofUA = spoofUserAgent(auth)
           windowHandle = await this.launchSilent(openUrl, {
             signal,
             timeoutMs: this.windowTimeoutMs,
+            ...(spoofDir ? { profileDir: spoofDir, keepProfile: true } : {}),
+            ...(spoofUA ? { userAgent: spoofUA } : {}),
             onError: (code) => {
               p.windowCode = code
               windowAbort.abort(new EvidenceHttpError('设备资料采集窗口已关闭', { windowAborted: true }))
@@ -471,6 +480,17 @@ export class EvidenceManager {
           // 关键差异：lead 上限是“剩余寿命的一半”（桌面端），不是固定 3-5 分钟。
           const lead = Math.min(LEAD_BASE_MS + this.random() * LEAD_JITTER_MS, (deadline - h) / 2)
           this.cache = { token: d.deviceToken, identity: p.identity, deadline, lead, receivedMono: h, receivedWall: this.now(), renewAt: deadline - lead }
+          // LOOMY_SPOOF=1：把服务端签发的 token 持久化到该账号 spoof profile（TTL 绑定 generation+deviceId，跨进程可复用）。
+          if (isSpoofEnabled() && auth?.userId) {
+            try {
+              injectSpoofDeviceToken(auth.userId, {
+                deviceToken: d.deviceToken,
+                remainingMs: Math.max(1000, Math.floor(deadline - h)),
+                consentVersion: d.consentVersion,
+                sdkVersion: d.sdkVersion,
+              })
+            } catch { /* 写回失败不影响当前缓存 */ }
+          }
           this.block = null
           this.backoff = null
           this.publish('ready', auth)
@@ -548,7 +568,7 @@ export class EvidenceManager {
       'Content-Type': 'application/json',
       Origin: new URL(base).origin,
       ...(auth?.cookie ? { Cookie: auth.cookie } : {}),
-    })
+    }, { spoofKey: auth?.userId || auth?.accountId || '' })
     let response
     try {
       response = await this.fetchImpl(`${base}/api/workspace/device-evidence/${op}`, {

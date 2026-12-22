@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { sha256Hex } from './util.mjs'
+import { spoofedDeviceId } from './spoof.mjs'
 
 export function pluginDataDir(env = process.env, home = os.homedir()) {
   const override = String(env.LOOMY_DESKTOP_DATA ?? '').trim()
@@ -88,6 +89,9 @@ export function installDeviceId({ env = process.env, home = os.homedir() } = {})
 
 /** 优先级：服务端下发的 deviceId > 本机官方客户端设备 ID > 按账号派生的稳定 ID。 */
 export function resolveDeviceId(auth) {
+  // LOOMY_SPOOF=1：每账号一套持久化伪造设备 ID（优先于 model-session 下发 / ~/.loomy/device-id）。
+  const spoofed = spoofedDeviceId(auth)
+  if (spoofed) return spoofed
   const given = typeof auth?.deviceId === 'string' ? auth.deviceId.trim() : ''
   if (/^[A-Za-z0-9][A-Za-z0-9._~-]{0,63}$/.test(given)) return given
   const install = installDeviceId()

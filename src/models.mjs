@@ -1,7 +1,7 @@
 // 模型目录：与桌面端一致，先 /desktop/models（Chromium session.fetch 风格头 + Bearer，不带 token 头）
 // → 回退 /models（token + Bearer，兼容老会话）→ 内置兜底。
 // 行类型 chat / image / video；chat 模型带 reasoning 档位与倍率。
-import { FALLBACK_CHAT_MODELS, MODEL_BASE, REASONING_EFFORTS } from './constants.mjs'
+import { FALLBACK_CHAT_MODELS, FREE_MODEL_ID, FREE_MODEL_NAME, MODEL_BASE, REASONING_EFFORTS } from './constants.mjs'
 import { chromiumHeaders } from './desktop-headers.mjs'
 import { clipText, isPlainObject } from './util.mjs'
 
@@ -84,6 +84,26 @@ export function buildChatModel({ id, name, context, output, image = false, effor
   }
 }
 
+/** 免费通道虚拟模型（/free/assistant/completion，0 积分；不支持工具与多模态）。 */
+export function freeChatModel() {
+  return buildChatModel({
+    id: FREE_MODEL_ID,
+    name: FREE_MODEL_NAME,
+    context: 4096,
+    output: 256,
+    toolCall: false,
+    reasoning: false,
+    free: true,
+  })
+}
+
+/** 在模型表里挂上免费通道虚拟模型（不修改传入对象）。 */
+export function withFreeModel(models) {
+  const out = { ...(models && typeof models === 'object' ? models : {}) }
+  out[FREE_MODEL_ID] = freeChatModel()
+  return out
+}
+
 /** 内置兜底目录（未登录/线上目录不可用时的 config 默认值）。 */
 export function fallbackModels() {
   const out = {}
@@ -99,6 +119,7 @@ export function fallbackModels() {
       free: rate === 0,
     })
   }
+  out[FREE_MODEL_ID] = freeChatModel()
   return out
 }
 
@@ -285,12 +306,13 @@ export async function fetchModelCatalog({ auth, fetchImpl = fetch, signal, log =
   if (!token) return { models: fallbackModels(), source: 'fallback' }
   const base = String(auth?.modelBaseUrl || MODEL_BASE).replace(/\/+$/, '')
   const errors = []
+  const spoofKey = auth?.userId || auth?.accountId || ''
   // 桌面端源码：GET <base>/desktop/models，headers 仅 Accept: application/json + Authorization: Bearer（session.fetch）。
   try {
     const { response, payload } = await getJson(fetchImpl, `${base}/desktop/models`, chromiumHeaders({
       Accept: 'application/json',
       Authorization: `Bearer ${token}`,
-    }), signal)
+    }, { spoofKey }), signal)
     if (response.ok) {
       const models = normalizeDesktopModels(payload)
       if (hasModels(models)) return { models, source: 'desktop/models' }
@@ -307,7 +329,7 @@ export async function fetchModelCatalog({ auth, fetchImpl = fetch, signal, log =
       Accept: 'application/json',
       token,
       Authorization: `Bearer ${token}`,
-    }), signal)
+    }, { spoofKey }), signal)
     if (response.ok) {
       const models = normalizeGatewayModels(payload)
       if (hasModels(models)) return { models, source: 'models' }

@@ -68,6 +68,14 @@ export const FALLBACK_CHAT_MODELS = {
 
 export const REASONING_EFFORTS = ['none', 'low', 'medium', 'high', 'xhigh']
 
+// 免费通道（配额绕过）：模型网关 /api/v1/free/assistant/completion（0 积分，实测 2026-12-22）。
+// 单次 completion_tokens 硬顶 15；插件把后续分段调用串起来拼答案。虚拟模型 id 在 /chat/completions 上被拦截。
+export const FREE_MODEL_ID = 'loomy-free'
+export const FREE_MODEL_NAME = 'Loomy Free（免费补全通道 · 0 积分）'
+export const FREE_COMPLETION_PATH = '/free/assistant/completion'
+export const FREE_DEFAULT_SEGMENTS = 8
+export const FREE_MAX_SEGMENTS = 256
+
 // 桌面端会附带设备证据头（X-Loomy-Device-Token + X-Loomy-Risk-Authorized）的 POST 路径。
 export const EVIDENCE_POST_PATHS = [
   /^points\/(?:first-login|daily-check-in|activation|redemption-codes\/redeem)$/,

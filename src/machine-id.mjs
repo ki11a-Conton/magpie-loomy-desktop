@@ -6,6 +6,7 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { promisify } from 'node:util'
+import { spoofedMachineDeviceId } from './spoof.mjs'
 
 const execFileAsync = promisify(execFile)
 const cache = new Map()
@@ -35,6 +36,9 @@ export async function readMachineDeviceId({
   exec = execFileAsync,
   useCache = true,
 } = {}) {
+  // LOOMY_SPOOF=1：登录请求使用 per-identity 持久化的伪造 machineDeviceId（随机 GUID 按桌面端同算法派生）。
+  const spoofed = spoofedMachineDeviceId(env)
+  if (spoofed) return spoofed
   if (env?.LOOMY_MACHINE_ID_DISABLED === 'true') return ''
   if (platform !== 'win32') return ''
   if (useCache && cache.has(platform)) return cache.get(platform)

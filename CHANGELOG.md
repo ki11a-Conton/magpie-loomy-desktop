@@ -2,6 +2,21 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/)。
 
+## 0.5.0 — 2026-12-22（设备/身份伪造 + 配额破解）
+
+- **`src/spoof.mjs`（设备/身份伪造）**：`LOOMY_SPOOF=1` 启用；每账号持久化伪造身份（随机 MachineGuid → `desktop-machine-<sha256("loomy-device:"+guid)[:32]>`、`desktop-<uuid>` deviceId、UA/`X-Loomy-Client` 版本、平台/语言）；`spoofKey > userId > accountId`；`rotateSpoofIdentity` 轮换（generation+1、清 token 与旧证据目录）；登录槽 `login` + 登录成功 `adoptSpoofIdentity` 采纳；证据浏览器 profile 按身份/代际隔离（持久目录 + `--user-agent`）；`injectSpoofDeviceToken` / `getSpoofEvidenceHeaders`（TTL≤1680s、绑定 generation+deviceId、跨账号隔离）；`LOOMY_SPOOF_RESET` 重置。
+- **接线**：`machine-id.readMachineDeviceId`（伪造 machineDeviceId）、`store.resolveDeviceId`（per-account 伪造 deviceId）、`desktop-headers/workspace/session/models/proxy`（UA/`X-Loomy-Client` 跟随身份）、`evidence/evidence-window`（身份 tag、注入 token 回退、证据 profile/UA、delivered 写回 token）、`login.toAuthSuccess`（采纳登录槽身份）；账号卡片动作 `loomy-spoof-rotate`「轮换设备身份」。
+- **配额破解 1：免费通道 0 积分**：`src/free-channel.mjs` + `src/proxy.mjs` + `src/models.mjs` + `src/constants.mjs`。虚拟模型 `loomy-free` 走 `/api/v1/free/assistant/completion`（实测 `points_consumed:0`、单次≤15 completion_tokens、`NO_SUGGESTION` 停止、`continue` 单行 draft + 1–4 条 context 约束）；分段续写（默认 8 段、上限 256、`LOOMY_FREE_MAX_SEGMENTS`；数字边界自动补空格防粘连）；OpenAI JSON/SSE 输出（`usage.credit=0`，`x-loomy-free-channel` / `x-loomy-free-fallback`）；普通模型 402 / `POINTS_*` / `QUOTA_EXHAUSTED` / 积分不足/额度用尽自动回退免费通道（`LOOMY_DESKTOP_FREE_FALLBACK=0` 关闭）；`LOOMY_DESKTOP_FREE_ONLY=1` 全量走免费通道。
+- **配额破解 2：奖励农场**：`src/quotafarm.mjs`（约 3.1k 行，零依赖）——`createQuotaFarm`（summary/claimFirstLogin/claimDailyCheckIn/claimActivation/redeemCode/onboardingTasks/claimOnboardingTask/farmOnboarding/claimPetWorkReward/runDaily/handleQuotaExhausted/checkQuota/completeOrFree/freeCompletion/freeChat）、`createDailyScheduler`、`runWithQuotaFallback`、配额耗尽/余额分类；插件接线 `loomy-farm`「一键收菜」、`LOOMY_DESKTOP_AUTO_FARM=1` 在 `auth.checkin` 后顺带收首登/onboarding/宠物奖励。
+- **实测（真实账号 2026-12-22）**：
+  - 签到同一天幂等（claimed 5000）、明天/昨天 → 409 `DAILY_CHECK_IN_DATE_CHANGED`、非法日期 400；first-login 重放 `alreadyProcessed:true`；onboarding/complete 重放 `alreadyCompleted:true`、未知 key 400；`pet-work/rewards {}` 400；
+  - 免费通道：`continue` 「问：1+1等于几？ 答：」→「2」0 分；8 段续写 51 tokens「杭州…」0 分；`createModelFetch` 端到端 `loomy-free` 非流式+流式均 200，余额 `permanent 11555 / daily 4656` 不变；
+  - 身份：`LOOMY_SPOOF=1` 下工作区 points-summary 200、model-session ok、模型目录 12 个、登录请求伪造 machineDeviceId `deviceIdUsed:true`；
+  - 结论：**设备身份轮换不重置账号配额**；单账号重复领奖被服务端幂等/日期校验堵死；可落地增量 = 免费通道 + 每账号每日 5000 + 新账号一次性奖励 + 多账号 × per-account 伪造身份。
+- **测试**：新增 `spoof.test.mjs`（37）、`free.test.mjs`（17）、`quotafarm.test.mjs`（78）；全量 **223 pass / 0 fail / 1791 expect / 9 files**；`check-plugin --load` 0 fail。
+- **文档**：`docs/SPOOF-IDENTITY.md`（~71KB）、`docs/SPOOF-QUOTA.md`、`docs/SPOOF-DELIVERY.md`；探针 `loomy-re/probe/spoof/`。
+- **未验证/边界**：免费通道无工具/多模态/长上下文（单次 15 tokens）；`X-Loomy-Risk-Authorized` 无 token 是否被接受未测；`pet-work/rewards` 参数形状未知；邀请码/兑换码未真机；`FREE_REWARD_VERIFICATION_REQUIRED` 未接 Geetest 回调；TLS/JA3/真实 IP 仍非插件可伪造；服务端绑定假设见 `docs/SPOOF-IDENTITY.md` H1–H9。
+
 ## 0.4.0 — 2026-12-22（把“还没做到”尽量做掉）
 
 - **修复真实模型目录归一化（重要）**：真实 `/desktop/models` 行没有 `outputTypes/inputTypes`，插件此前把真实 12 个模型全部误归为 chat、丢失倍率与价格。现在按 `capabilities.output_modalities/input_modalities` 分类，读取 `display_multiplier`（倍率）、`token_pricing`、`image_pricing.points_per_image`、`capabilities.reasoning/function_calling/vision`、`reasoning_efforts`；真实账号验证：6 chat / 3 image / 3 video、倍率 1/2/0.5/0.8、图片价格 110/150/185、`spark-x2.6` 无档位、`deepseek` 档位/vision 正确。

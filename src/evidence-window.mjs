@@ -30,6 +30,9 @@ const safeKill = (child) => {
  * @param {(code?: string) => void} [opts.onError]
  * @param {boolean} [opts.headless] 默认 true；false 时用离屏窗口（不推荐，可能被用户看到）
  * @param {object} [opts.env]
+ * @param {string} [opts.profileDir] 指定 Chrome profile 目录（spoof：每身份隔离持久 profile，不删除）
+ * @param {string} [opts.userAgent] 指定 Chrome UA（spoof：与身份 profile 一致）
+ * @param {boolean} [opts.keepProfile] 关闭时保留 profileDir（spoof 持久身份需要）
  * @returns {Promise<{close: () => void, port: number, pid: number}>}
  */
 export async function openHeadlessEvidenceWindow({
@@ -40,18 +43,26 @@ export async function openHeadlessEvidenceWindow({
   onError = () => {},
   headless = true,
   env = process.env,
+  profileDir: givenProfileDir = '',
+  userAgent = '',
+  keepProfile = false,
 } = {}) {
   const parsed = new URL(url)
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') throw new Error('设备证据窗口地址无效')
   if (!executable) throw new Error('没有找到 Chrome / Edge（可用 LOOMY_DESKTOP_BROWSER 指定）')
   if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError')
 
-  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'loomy-evidence-window-'))
+  const persistent = typeof givenProfileDir === 'string' && givenProfileDir.trim() !== ''
+  const profileDir = persistent
+    ? (fs.mkdirSync(givenProfileDir, { recursive: true, mode: 0o700 }), givenProfileDir)
+    : fs.mkdtempSync(path.join(os.tmpdir(), 'loomy-evidence-window-'))
+  const ownsProfile = !persistent && !keepProfile
   const args = [
     ...(headless ? ['--headless=new'] : ['--window-position=-32000,-32000']),
     '--remote-debugging-port=0',
     '--remote-allow-origins=*',
     `--user-data-dir=${profileDir}`,
+    ...(typeof userAgent === 'string' && userAgent ? [`--user-agent=${userAgent}`] : []),
     '--no-first-run',
     '--no-default-browser-check',
     '--disable-features=Translate',
@@ -69,6 +80,7 @@ export async function openHeadlessEvidenceWindow({
   let timer = null
 
   const removeProfile = (attempt = 0) => {
+    if (!ownsProfile) return // 持久身份 profile（spoof）或调用方提供的目录：不删除
     try {
       fs.rmSync(profileDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 120 })
       return

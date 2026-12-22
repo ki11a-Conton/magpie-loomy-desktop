@@ -6,6 +6,7 @@ import { launchBrowser } from './browser.mjs'
 import { COOKIE_NAME, WORKSPACE_BASE } from './constants.mjs'
 import { pageShell, sendHtml, sendJson, startLocalServer } from './local-server.mjs'
 import { clipText, sleep } from './util.mjs'
+import { adoptSpoofIdentity, isSpoofEnabled } from './spoof.mjs'
 import {
   buildAuthFromCookie,
   completeDesktopLogin,
@@ -19,6 +20,10 @@ const LOGIN_TIMEOUT_MS = 10 * 60 * 1000
 const POLL_MS = 1200
 
 export function toAuthSuccess(auth) {
+  // LOOMY_SPOOF=1：登录成功后把登录槽的伪造机器身份采纳为账号身份（已有账号身份则保持）。
+  if (isSpoofEnabled() && auth?.userId) {
+    try { adoptSpoofIdentity('login', auth.userId, { consumeSource: true }) } catch { /* 身份采纳失败不影响登录 */ }
+  }
   return {
     type: 'success',
     access: auth.access || '',

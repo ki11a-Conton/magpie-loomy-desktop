@@ -14,9 +14,14 @@ import {
   DESKTOP_CHROMIUM_VERSION,
   DESKTOP_ELECTRON_VERSION,
 } from './constants.mjs'
+import { isSpoofEnabled, spoofChromiumHeaders } from './spoof.mjs'
 
 /** 与 Loomy 桌面端一致的 Chromium UA（按当前平台生成平台段）。 */
 export function desktopUserAgent(platform = process.platform) {
+  if (isSpoofEnabled()) {
+    const h = spoofChromiumHeaders('login', {})
+    if (h['User-Agent']) return h['User-Agent']
+  }
   const osPart = platform === 'darwin'
     ? 'Macintosh; Intel Mac OS X 10_15_7'
     : platform === 'linux'
@@ -26,7 +31,11 @@ export function desktopUserAgent(platform = process.platform) {
 }
 
 /** Chromium session.fetch 的默认头（工作区 / 登录 / 目录 / 设备证据）。 */
-export function chromiumHeaders(extra = {}, { platform = process.platform } = {}) {
+export function chromiumHeaders(extra = {}, { platform = process.platform, spoofKey = '' } = {}) {
+  // LOOMY_SPOOF=1：按身份 profile 生成一致 UA / Accept-Language（默认 login 身份，账号请求传 spoofKey）。
+  if (isSpoofEnabled()) {
+    return spoofChromiumHeaders(spoofKey || 'login', extra && typeof extra === 'object' ? extra : {})
+  }
   return {
     'User-Agent': desktopUserAgent(platform),
     'Accept-Encoding': 'gzip, deflate, br, zstd',

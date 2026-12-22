@@ -14,6 +14,7 @@ import {
   DEFAULT_MAX_OVERLOAD_RETRIES,
   DEFAULT_MAX_RATE_RETRIES,
   DEFAULT_MAX_RETRY_WAIT_MS,
+  FREE_MODEL_ID,
   KERNEL_VALUE,
   LOOMY_SIZE_REFUSAL_TEXT,
   MODEL_BASE,
@@ -35,6 +36,8 @@ import { chromiumHeaders, nodeFetchHeaders } from './desktop-headers.mjs'
 import { observeServerDate, signedTraceparent } from './client-mark.mjs'
 import { sanitizeChatBody } from './prompt-clean.mjs'
 import { resolveDeviceId } from './store.mjs'
+import { spoofClientHeader } from './spoof.mjs'
+import { freeChat, freeChatResponse, isQuotaFailure } from './free-channel.mjs'
 import {
   applyPointsCredit,
   clipText,
@@ -107,8 +110,9 @@ export function modelHeaders({
   extra = {},
 }) {
   const device = resolveDeviceId(auth)
+  const clientHeaderValue = spoofClientHeader(auth) || CLIENT_HEADER
   const mode = ['chat', 'images', 'videos-create', 'videos-get'].includes(profile) ? profile : 'chat'
-  const app = { Authorization: `Bearer ${token}`, 'X-Loomy-Client': CLIENT_HEADER }
+  const app = { Authorization: `Bearer ${token}`, 'X-Loomy-Client': clientHeaderValue }
   if (mode !== 'videos-get') app['Content-Type'] = 'application/json'
   if (mode === 'chat') {
     app['X-Loomy-Kernel'] = KERNEL_VALUE
@@ -464,6 +468,9 @@ export function createModelFetch({
   const loneChats = new Map()
   const promptClean = String(env.LOOMY_DESKTOP_PROMPT_CLEAN ?? '1') !== '0'
   const clientMark = String(env.LOOMY_DESKTOP_CLIENT_MARK ?? '1') !== '0'
+  // 配额破解：免费通道（/free/assistant/completion，0 积分）。
+  const freeFallback = String(env.LOOMY_DESKTOP_FREE_FALLBACK ?? '1') !== '0'
+  const freeOnly = String(env.LOOMY_DESKTOP_FREE_ONLY ?? '0') === '1'
   const envInt = (name, fallback) => {
     const n = Number(env?.[name])
     return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback
@@ -642,6 +649,30 @@ export function createModelFetch({
     }
   }
 
+  /**
+   * 免费通道回答：把 chat messages 交给 /free/assistant/completion 分段续写（0 积分）。
+   * failHard=false 时失败返回 null（调用方保留原始错误）；failHard=true 返回 502 错误响应。
+   */
+  async function freeAnswer({ auth, body, stream, failHard = false, fallback = false, signal }) {
+    const result = await freeChat({
+      session: auth?.access,
+      messages: body?.messages,
+      fetchImpl: gatewayFetch,
+      baseUrl: String(auth?.modelBaseUrl || MODEL_BASE).replace(/\/+$/, ''),
+      deviceId: resolveDeviceId(auth),
+      clientHeader: spoofClientHeader(auth) || CLIENT_HEADER,
+      signal,
+      env,
+    })
+    if (result.error) {
+      log?.(`[loomy-desktop] 免费通道失败：${clipText(result.error.message, 160)}`)
+      if (!failHard) return null
+      return providerErrorResponse(502, `Loomy 免费通道失败：${result.error.message}`, { code: 'loomy_free_failed' })
+    }
+    log?.(`[loomy-desktop] 免费通道回答：${result.calls} 段 / ${result.usage.completion_tokens} tokens / 0 积分`)
+    return freeChatResponse({ content: result.content, usage: result.usage, stream, model: FREE_MODEL_ID, created: result.created, fallback })
+  }
+
   async function handleChat({ authRef, url, bodyText, signal, inboundHeaders }) {
     let raw
     try {
@@ -658,6 +689,10 @@ export function createModelFetch({
     }
     const modelId = cleaned.body.model
     const stream = cleaned.body.stream !== false
+    // 免费通道：loomy-free 虚拟模型，或 LOOMY_DESKTOP_FREE_ONLY=1（全部 chat 走 0 积分通道）。
+    if (freeOnly || modelId === FREE_MODEL_ID || String(modelId || '').endsWith(`/${FREE_MODEL_ID}`)) {
+      return freeAnswer({ auth: authRef, body: cleaned.body, stream, failHard: true, signal })
+    }
     const base = String(authRef.modelBaseUrl || MODEL_BASE).replace(/\/+$/, '')
     const payloadText = JSON.stringify(cleaned.body)
     const requestBytes = Buffer.byteLength(payloadText)
@@ -685,6 +720,11 @@ export function createModelFetch({
       }
       const sizeMapped = mapSizeRefusal(response.status, text, requestBytes)
       if (sizeMapped) return sizeMapped
+      // 配额耗尽（402 / POINTS_* / 积分不足）：自动回退免费通道（0 积分），默认开启。
+      if (freeFallback && isQuotaFailure(response.status, text)) {
+        const fb = await freeAnswer({ auth, body: cleaned.body, stream, failHard: false, fallback: true, signal })
+        if (fb) return fb
+      }
       const mapped = errorFromEnvelopeText(response.status, text)
       return mapped.signInExpired ? signInExpiredResponse() : mapped.response
     }

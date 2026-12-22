@@ -11,6 +11,7 @@ import {
 import { LoomyApiError, parseWorkspaceEnvelope } from './errors.mjs'
 import { readInstallationAttribution as readInstallationAttributionImpl } from './attribution.mjs'
 import { chromiumHeaders } from './desktop-headers.mjs'
+import { spoofClientHeader } from './spoof.mjs'
 import { readMachineDeviceId as readMachineDeviceIdImpl } from './machine-id.mjs'
 import { clipText, isPlainObject, parseRetryAfterMs, randomToken, sha256Base64url, sleep } from './util.mjs'
 
@@ -53,12 +54,14 @@ export function sessionCookieFromHeaders(headers) {
 }
 
 export class WorkspaceClient {
-  constructor({ baseUrl = WORKSPACE_BASE, cookie = '', fetchImpl = fetch, timeoutMs = DEFAULT_TIMEOUT_MS, clientHeader = CLIENT_HEADER } = {}) {
+  constructor({ baseUrl = WORKSPACE_BASE, cookie = '', fetchImpl = fetch, timeoutMs = DEFAULT_TIMEOUT_MS, clientHeader = CLIENT_HEADER, spoofKey = '' } = {}) {
     this.baseUrl = String(baseUrl).replace(/\/+$/, '')
     this.cookie = normalizeCookie(cookie)
     this.fetch = fetchImpl
     this.timeoutMs = timeoutMs
     this.clientHeader = clientHeader
+    // LOOMY_SPOOF=1 时该账号的 spoof profile key；UA / X-Loomy-Client 跟随该身份。
+    this.spoofKey = spoofKey
   }
 
   setCookie(cookie) {
@@ -70,14 +73,15 @@ export class WorkspaceClient {
     const verb = String(method).toUpperCase()
     // 桌面端工作区请求走 Electron session.fetch(Chromium)：wire 头带 Loomy 的 Chromium UA、zh-CN、
     // Sec-Fetch-Site: none / Sec-Fetch-Mode: no-cors / Sec-Fetch-Dest: empty 与 br,zstd 的 Accept-Encoding。
+    const effectiveClientHeader = spoofClientHeader(this.spoofKey) || this.clientHeader
     const finalHeaders = chromiumHeaders({
       Accept: 'application/json',
-      ...(this.clientHeader && clientHeader ? { 'X-Loomy-Client': this.clientHeader } : {}),
+      ...(this.clientHeader && clientHeader ? { 'X-Loomy-Client': effectiveClientHeader } : {}),
       ...(this.cookie ? { Cookie: this.cookie } : {}),
       ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       ...(verb !== 'GET' && verb !== 'HEAD' && origin ? { Origin: new URL(this.baseUrl).origin } : {}),
       ...headers,
-    })
+    }, { spoofKey: this.spoofKey })
     // 只读请求（GET/HEAD）在上游 429/5xx/网络错误时重试；POST 不自动重试（避免重复副作用）。
     const canRetry = verb === 'GET' || verb === 'HEAD'
     const maxAttempts = canRetry ? 3 : 1

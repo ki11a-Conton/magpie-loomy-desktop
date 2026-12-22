@@ -49,6 +49,7 @@ export class SessionManager {
         baseUrl: auth?.workspaceBase || WORKSPACE_BASE,
         cookie,
         fetchImpl: this.fetch,
+        spoofKey: auth?.userId || auth?.accountId || '',
       })
       let data
       try {
