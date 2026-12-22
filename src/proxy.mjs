@@ -179,7 +179,13 @@ export function retryAfterMsOf(response) {
 
 const RATE_LIMIT_CODE_RE = /^(?:429|RATE_LIMITED|RATE_LIMIT(?:_[A-Z0-9]+)?|ACCOUNT_RATE_LIMITED|REQUEST_BUDGET|TOO_MANY_REQUESTS|THROTTLED)$/i
 // 官方错误文案示例：「每分钟请求次数达到上限，请降低请求频率后重试」「每分钟 token 用量达到上限…」「并发请求数达到上限…」「当日请求用量达到上限…」
-const RATE_LIMIT_TEXT_RE = /(?:请求|操作|调用|访问)?(?:过于)?频繁|限流|too many requests|rate[\s_-]?limit|throttl|每分钟[^。；;]{0,24}(?:请求|token|用量|次数)|并发(?:请求)?(?:数)?[^。；;]{0,20}(?:上限|超限)|(?:请求|调用|访问)(?:次数|用量)?[^。；;]{0,20}(?:达到|超过)上限|请求频率|当日[^。；;]{0,20}(?:上限|用尽)/i
+const RATE_LIMIT_TEXT_RE = /(?:请求|操作|调用|访问)?(?:过于)?频繁|限流|too many requests|rate[\s_-]?limit|throttl|每分钟[^。；;]{0,24}(?:请求|token|用量|次数)|并发(?:请求)?(?:数)?[^。；;]{0,20}(?:上限|超限)|(?:请求|调用|访问)(?:次数|用量)?[^。；;]{0,20}(?:达到|超过)上限|请求频率|当日[^。；;]{0,20}(?:上限|用尽)|今日免费|免费次数|明日再试|明天再试/i
+// 免费模型每日额度用尽（例如 qwen3.8-flash 免费：今日免费次数已用完，请明天再试）。
+// 这不是短时限流：不能按 Retry-After 反复重试/整账号冷却，否则会把同账号的付费模型一起卡住。
+const DAILY_FREE_QUOTA_TEXT_RE = /今日免费|免费次数已用完|明日再试|明天再试/i
+export function isDailyFreeQuotaText(text) {
+  return DAILY_FREE_QUOTA_TEXT_RE.test(String(text ?? ''))
+}
 
 /** 从 JSON 正文识别限流信封（有些网关用 HTTP 200 + 业务码/文案表示限流）。 */
 export function rateLimitSignalFromText(text) {
@@ -593,6 +599,13 @@ export function createModelFetch({
       }
 
       if (peek.rateLimit) {
+        // 免费模型的每日免费次数用尽：直接返回明确错误，不重试、不进账号级限流器、也不返回 429（避免 magpie 把整个账号标记为 quota rest，连带封住付费模型）。
+        if (isDailyFreeQuotaText(peek.rateLimit.message)) {
+          try { await response.body?.cancel?.() } catch { /* ignore */ }
+          const why = messageFromText(peek.rateLimit.message) || '今日免费次数已用完，请明天再试'
+          const res = providerErrorResponse(400, `Loomy 免费模型：${why}（北京时间 0 点重置；其它模型/账号不受影响）`, { code: 'loomy_free_calls_exhausted' })
+          return { response: markLocal(res) }
+        }
         try { await response.body?.cancel?.() } catch { /* ignore */ }
         let retryAfter = retryAfterMsOf(response)
         if ((retryAfter === null || retryAfter <= 0) && peek.rateLimit.retryAfterMs) retryAfter = peek.rateLimit.retryAfterMs

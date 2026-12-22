@@ -311,6 +311,40 @@ describe('proxy: 免费模型与配额回退', () => {
     expect(calls.some((c) => c.url === FREE_URL)).toBe(true)
   })
 
+  test('每日免费次数用尽（上游 429）立即返回明确错误，不重试、不进入账号冷却；付费模型不受影响', async () => {
+    const calls = []
+    const fetchImpl = async (url, init) => {
+      calls.push({ url, init })
+      const h = init.headers || {}
+      if (h['X-Loomy-Request-Purpose'] === 'assistant.asr-correct') {
+        return new Response(JSON.stringify({
+          error: { message: '今日免费次数已用完，请明天再试', type: 'rate_limit_error', code: 429, metadata: { provider_name: 'loomy' } },
+        }), { status: 429, headers: { 'content-type': 'application/json', 'retry-after': '6182' } })
+      }
+      return jsonRes({ choices: [{ message: { role: 'assistant', content: '正常' } }], usage: { points_consumed: 1, credit: 1 } })
+    }
+    const proxyFetch = createModelFetch({
+      getAuth: async () => baseAuth(), sessions: sessions(), fetchImpl, log: () => {},
+      env: { LOOMY_DESKTOP_FREE_FALLBACK: '1', LOOMY_DESKTOP_MAX_RATE_RETRIES: '0', LOOMY_DESKTOP_MAX_WAIT_MS: '1000' },
+    })
+    const res = await proxyFetch(`${MODEL_BASE}/chat/completions`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'loomy-free-qwen', stream: false, messages: [{ role: 'user', content: '你好' }] }),
+    })
+    expect(res.status).toBe(400)
+    const j = await res.json()
+    expect(j.error.code).toBe('loomy_free_calls_exhausted')
+    expect(j.error.message).toContain('今日免费次数已用完')
+    expect(calls).toHaveLength(1)
+
+    const res2 = await proxyFetch(`${MODEL_BASE}/chat/completions`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'spark-x', stream: false, messages: [{ role: 'user', content: '你好' }] }),
+    })
+    expect(res2.status).toBe(200)
+    expect(calls).toHaveLength(2)
+  })
+
   test('正常请求不受影响；关闭回退时不走免费通道', async () => {
     const calls = []
     const fetchImpl = async (url) => {
