@@ -116,6 +116,7 @@
 ## 7. 限流与请求体上限
 
 - 正常响应没有 `x-ratelimit-*` / `Retry-After` 头（真实实测）；**2026-12-22 受控探测**：20 并发 `spark-x2.6` 全 200（987–1430ms）；间隔 10.5s 后 30 并发 → 20×200 + **10×429**（279–659ms 快速拒绝）。429 形态：HTTP 429 JSON `{error:{code:429,type:"rate_limit_error",message:"模型服务当前繁忙，请稍候",metadata:{provider_name:"iflytek-spark-loomy-2"}}}`，无 `Retry-After`、无 `x-ratelimit-*`，仅 `x-trace-id`。阈值线索：并发上限≈20 或短窗口配额≈40 次（两者均吻合；21–29 并发未测）。50 个逻辑请求实际扣 34 分（40 个成功响应 usage 合计 40；6 个成功 200 未入账，3 次复核未补记；429 未扣费）。
+- **DeepSeek V4.1 Flash 补充（2026-12-22 12:00）**：同一 429 形态/provider `iflytek-spark-loomy-2`；单请求 200 但 5.8/8.5/24.2s；20 并发 20×429；5 并发 5×200（一个 25.5s）；等待 10.5s 后 10 并发 10×429；刚成功后紧接 2 并发/单请求也可能 429（短等后曾恢复）。当前观察：DeepSeek 并发安全面约 2–5，10+ 突发必 429；建议 `LOOMY_DESKTOP_MAX_CONCURRENCY=2` 或高并行改用 spark；无 Retry-After，由 limiter 合成冷却。
 - 插件对 429 / 限流信封 / 5xx / 408 / 网络错误做自适应处理（详见 README 的「自适应限流」与 `src/limiter.mjs`）；
   识别信号：HTTP 429、`Retry-After` / `retry-after-ms`、JSON `code` 为 `RATE_LIMITED`/`RATE_LIMIT_*`（RPM/TPM/CONCURRENCY/DAILY）/`ACCOUNT_RATE_LIMITED`/`REQUEST_BUDGET`/`TOO_MANY_REQUESTS`/`THROTTLED`、文案含「频繁 / 限流 / too many requests / rate limit / throttle / 每分钟请求或 token 上限 / 并发请求数上限 / 当日用量上限」；HTTP 200/401/403 信封同样识别（识别顺序先于认证失效）。
 - 单请求请求体约 3 MiB 上限：超过 `3 MiB - 4 KiB` 主动 413；上游 400「请求有误，请重试；若多次出现请更新应用版本」在接近上限时改写 413。

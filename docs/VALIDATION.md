@@ -185,3 +185,10 @@ capabilities 形态、video/image 分类）、反代（chat SSE + `points_consum
 - `src/workspace.mjs`：`deviceEvidenceRequestId` 校验、`pickDeviceId`、`completeDesktopLogin`、`startDesktopLogin` 返回 attribution/device 使用标记；`src/login.mjs` auto/paste 接 `acceptLogin`；`index.mjs` 传入。
 - `src/proxy.mjs`：`/images/edits`（multipart 原样 + JSON 归一）、`/videos/{id}/cancel`、`readIncomingRequest` 保留原始字节；`src/models.mjs` 真实目录归一化修复。
 - `attribution.test.mjs`（7）+ headers 扩到 19 + index 46；总 **91 pass / 0 fail / 638 expect / 6 files**。
+
+### 9.5 DeepSeek V4.1 Flash 限流补测（2026-12-22 12:00）
+
+- `deepseek-v4.1-flash-1214`，`stream:false`、`max_tokens:8`、无重试，真实账号：单请求 200（5.77s / 8.53s / 24.16s，1 分/次）；20 并发 → **20×429**（248–393ms）；5 并发 → 5×200（其中一个 25.46s）；间隔 10.5s 后 10 并发 → **10×429**（266–422ms）；一次成功后紧接 2 并发 + 单请求也 429（短等 2s 后曾恢复 2×200）。
+- 原始 429：`{"error":{"message":"模型服务当前繁忙，请稍候","type":"rate_limit_error","param":null,"code":429,"metadata":{"provider_name":"iflytek-spark-loomy-2"}}}`，无 Retry-After/x-ratelimit；与 spark 同一 provider 池。
+- 45 次尝试：12×200 / 33×429，实扣 10 分；daily 4666→4656。
+- 结论：DeepSeek 当时比 spark 更敏感（容量/短窗口/账号并发窗口 2–5 之间，无法唯一区分）；建议 `LOOMY_DESKTOP_MAX_CONCURRENCY=2`（最多 4–5），避免 10+ 突发；高并行用 spark-x2.6。详见 `loomy-re/evidence/deepseek-v4.1-rate-limit-2026-12-22.md`。
