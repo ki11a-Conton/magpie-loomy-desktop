@@ -16,14 +16,15 @@
 
 - 授权页：`https://loomy.xunfei.cn/auth/desktop/authorize?request_id=…`（PKCE；回调 `loomy-desktop://auth/callback?code=…`）。
 - `POST /api/auth/desktop/requests` → 授权 URL；`POST /api/auth/desktop/token`（code + request_id + verifier + state）→ `Set-Cookie: loomy_web_session`。
-  - `desktop/requests` 的桌面端候选请求体：`{clientId, redirectUri, state, codeChallenge, codeChallengeMethod:"S256", deviceEvidence:{version:1}}`，
-    优先加 `deviceId`（`desktop-machine-<sha256("loomy-device:"+MachineGuid)[:32]>`，Windows 取自 `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid`），
-    并可能带 `installationAttribution.channel/visitedId`；服务端 400 `INVALID_REQUEST` 时依次回退（带 deviceId → 不带 → 不带 deviceEvidence）。
+  - `desktop/requests` 的候选请求体（桌面端顺序，去重）：`{...base, deviceId, channel, visitedId}`（deviceId+attribution）→ `{...base, deviceId}` → `{...base, channel, visitedId}` → `{...base, deviceEvidence:{version:1}}` → 去掉 deviceEvidence。
+    `deviceId` = `desktop-machine-<sha256("loomy-device:"+MachineGuid)[:32]>`（Windows 注册表）；`channel/visitedId` 来自安装归因 marker（见 `attribution.mjs`）。服务端 400 `INVALID_REQUEST/INVALID_PARAM` 才下一档。
   - `desktop/token` body：`{requestId, code, codeVerifier, clientId, redirectUri}`。
   - 登录请求走 `session.fetch`（Chromium 头）：`Accept: application/json`、`Content-Type: application/json`、`X-Loomy-Client: loomy-desktop/2.0.2`（无 Origin）。
   - `authorizeUrl` 严格校验：origin/路径匹配、无用户名密码、query 只有 `request_id` 且等于本次 requestId（桌面端 `SD()`）。
-  - token 响应若带 43 位 `completionToken`，桌面端会 `POST /api/auth/desktop/complete {requestId, codeVerifier, completionToken}`（3 次 / 500ms / 5s 超时，失败忽略）；插件已实现。
-  - `desktop/requests` 真实响应带 `deviceEvidence:{version:1, requestId}`；桌面端登录成功后交给 `DeviceEvidenceService.acceptLogin` 直接轮询 result（不重新 requests、不开浏览器）。**插件未实现该 login 种子模式**（未真机验证授权页是否 deliver）。
+  - token 响应若带 43 位 `completionToken`，桌面端会 `POST /api/auth/desktop/complete {requestId, codeVerifier, completionToken}`（3 次 / 500ms / 5s 超时，失败忽略）；插件已实现。真实探针：合法格式的伪造 requestId → **409 `DESKTOP_LOGIN_EXPIRED`**；requestId 非 43 位/非法 → **400 `INVALID_REQUEST`**；`codeVerifier/completionToken` 格式问题在 requestId 查库前不单独报 400。
+  - `desktop/requests` 真实响应：`{requestId, authorizeUrl, expiresIn:600, deviceEvidence:{version:1, requestId}}`，且 `deviceEvidence.requestId === 登录 requestId`。桌面端登录成功后交给 `DeviceEvidenceService.acceptLogin` 直接轮询 result（不重新 requests、不开浏览器）。
+    - **插件已接线（0.4.0，best-effort）**：`startDesktopLogin` 校验 version=1 / 43 位 / 与登录 requestId 相等后返回 `deviceEvidenceRequestId`；auto/paste 登录成功后后台 `evidence.acceptLogin(auth,{requestId, codeVerifier: login.verifier})`，失败静默；Cookie 粘贴登录不接。
+    - 真实探针：**登录完成前**用现有 Cookie 轮询该 seed 的 result → 6 次（0→10.7s）全部 **409 `DEVICE_EVIDENCE_EXPIRED`**（cancel 也 409）；授权页在 `authorized` 时才会调用 `device-evidence/open {requestId, collect:true}`，仅当 `sessionStorage['loomy-device-consent:<requestId>:<consentVersion>']==='yes'` 才采集、否则 `finish skipped`，随后自动跳转回调。→ seed 只在真实授权页采集后可能 delivered；未完成真实登录，delivered/skipped 路径未验证。
 - 登录态交换：`GET /api/workspace/auth/me`（userId / phone 等）→ `POST /api/workspace/auth/model-session` →
   `{session, baseUrl, expiresAt, deviceId?}`。session 约 32 字符，有效期约 14 天；临近过期/401/业务码 `100002` 时用 Cookie 重换。
 - 三种登录方式（浏览器自动捕捉 / 粘贴回调令牌 / 粘贴 Cookie）最终等价于同一套 `loomy_web_session` + `model-session`。
@@ -31,12 +32,14 @@
 ## 3. 模型目录
 
 - 与桌面端一致：先 `GET /api/v1/desktop/models`（`Accept: application/json` + Bearer，Chromium 头）→ 失败回退 `GET /api/v1/models`（token + Bearer）→ 仍失败用内置兜底列表。
-- 真实行包含 `type`、`protocol`、`context_length`、`max_output_tokens`、`reasoning_efforts`、`default_reasoning_effort`、
-  `capabilities.{reasoning,vision,function_calling,streaming,input_modalities,output_modalities}`。
+- 真实行包含 `type`、`protocol`、`context_length`、`max_output_tokens`、`reasoning_efforts`、`default_reasoning_effort`、`display_multiplier`、
+  `token_pricing`、`image_pricing`（图片 `{points_per_image}`），以及
+  `capabilities.{reasoning,vision,function_calling,streaming,input_modalities,output_modalities}`。**没有 `outputTypes/inputTypes`**。
 - **分类以 `capabilities.output_modalities` 为准**：含 `text` → chat、含 `image` → image、含 `video` → video；线上有些 Seedance 视频模型的 `type` 写成 `chat`。
-- 推理档位：仅当 `capabilities.reasoning === true` 或提供了 `reasoning_efforts` 时才生成 `variants`。
+- 推理档位：仅当 `capabilities.reasoning === true` 或提供了 `reasoning_efforts` 时才生成 `variants`；`capabilities.function_calling` 决定 `tool_call`。
 - 视觉输入看 `capabilities.input_modalities` 是否含 `image`（或 `vision: true`）。
-- 2026-12-21 实测目录：6 chat + 3 image + 3 video（见 README 的模型表）。
+- 倍率：`display_multiplier`（兼容名称 `(x…)`）；价格：聊天 `token_pricing` → `tokenPricing`，图片 `image_pricing.points_per_image` → `imagePricing`。
+- 2026-12-22 修复 `normalizeDesktopModels`（此前只读 `outputTypes/output_types`，会把真实 12 个模型全归为 chat、倍率/价格丢失）；修复后真实验证：6 chat + 3 image + 3 video；倍率 `spark 1 / deepseek 2 / Hy4 0.5 / GLM 0.8`；图片价格 110/150/185；`auto` 无推理档位、`spark-x2.6` reasoning=false。
 
 ## 4. 模型请求（按真实桌面端抓包对齐）
 
@@ -85,7 +88,8 @@
   `mark = hex(HMAC-SHA256(H1, M)[0:4])`；`K = 2aa2990d…`（2.0.2 内嵌，版本绑定）；`DIGEST = sha256(utf8(body 截 65536 字节))[:32]`（GET 无 body 用空串摘要）；
   `PATH` 从第一个 `/api/` 起；分钟数用响应 `Date` 头 +500ms 校正。仅 `CLIENT_VERSION=2.0.2` 的 chat 启用；失败/版本不符回退普通 traceparent。
   native 门控本身要求 exe 名 `Loomy.exe` + 原路径 `.node`，但纯 JS 复刻不需要该门控（与 native 43/43 对拍一致）；`LOOMY_DESKTOP_CLIENT_MARK=0` 关闭。
-- 端点：chat `POST /api/v1/chat/completions`（SSE 透传，`usage.points_consumed` → `usage.credit`）；images `POST /api/v1/images/generations`；videos `POST /api/v1/videos`、`GET /api/v1/videos/{id}`、`GET /api/v1/videos/{id}/content`。
+- 端点：chat `POST /api/v1/chat/completions`（SSE 透传，`usage.points_consumed` → `usage.credit`）；图片生成 `POST /api/v1/images/generations`；图片改图 `POST /api/v1/images/edits`（multipart 原样转发或 JSON 归一，purpose `image_edit`）；视频 `POST /api/v1/videos`、`POST /api/v1/videos/{id}/cancel`、`GET /api/v1/videos/{id}`、`GET /api/v1/videos/{id}/content`。
+- 真实图片实测（2026-12-22）：生成 `Hy-Image-3.5-preview` 200（110 分，PNG 1.93MB）；改图 `hy-image`/`seedream-5-lite` → 400 `model_operation_unsupported`（字段被接受、0 分），`doubao-seedream-5.5` 经插件 200（185 分、11.8s、`points_consumed=185`）；改图出站头：Node 默认 + Authorization + Client + `X-Loomy-Request-Purpose: image_edit` + `X-Loomy-Device-ID`（无 Kernel/Request-Id/traceparent；证据仅 POST+gU 可用时附）。视频未真实创建（成本不明确）。
 - 登录：`completionToken` → `/api/auth/desktop/complete`；设备 ID 取 `deviceId ?? loomyId ?? loomy_id` 并校验格式。
 
 ## 5. 积分与签到
@@ -107,11 +111,11 @@
 - TTL/lead：TTL≤1680s；`lead = min(3min + rand·3min, 剩余寿命/2)`；单调时钟；墙钟漂移>5s 失效；身份绑定 userId/authGeneration/consentVersion；同 token 续期不延长旧 deadline；`ages` 记录。
 - 退避：`[15s,30s,60s,120s,300s,600s]`；429 尊重 `Retry-After`（min 2s/默认 60s）；轮询连续 4 次失败才放弃；仅 `POST + gU` 附缓存证据；`headersForGrant` 触发 silent 并最多等 12s（桌面 5s；插件另起 Chrome 冷启动较慢）。
 - 失败/超时则不带这两个头照常发请求；`LOOMY_DESKTOP_EVIDENCE_SILENT=0` 关闭 silent，`LOOMY_DESKTOP_AUTO_EVIDENCE=0` 关闭模型请求后台预热，`LOOMY_DESKTOP_EVIDENCE_MANUAL=1` 不开任何浏览器只打印链接。
-- 登录种子 `acceptLogin`（复用登录 requestId）未实现；`withdraw` 未暴露。
+- 登录种子 `acceptLogin`（复用登录 requestId/verifier）已接线为 auto/paste 登录后的 best-effort（见 §2；未登录前 result 409）；`withdraw` 未暴露。
 
 ## 7. 限流与请求体上限
 
-- 正常响应没有 `x-ratelimit-*` / `Retry-After` 头（真实账号实测）；限流阈值未知（≤15 并发 `spark-x2.6` 小请求未触发）。
+- 正常响应没有 `x-ratelimit-*` / `Retry-After` 头（真实实测）；**2026-12-22 受控探测**：20 并发 `spark-x2.6` 全 200（987–1430ms）；间隔 10.5s 后 30 并发 → 20×200 + **10×429**（279–659ms 快速拒绝）。429 形态：HTTP 429 JSON `{error:{code:429,type:"rate_limit_error",message:"模型服务当前繁忙，请稍候",metadata:{provider_name:"iflytek-spark-loomy-2"}}}`，无 `Retry-After`、无 `x-ratelimit-*`，仅 `x-trace-id`。阈值线索：并发上限≈20 或短窗口配额≈40 次（两者均吻合；21–29 并发未测）。50 个逻辑请求实际扣 34 分（40 个成功响应 usage 合计 40；6 个成功 200 未入账，3 次复核未补记；429 未扣费）。
 - 插件对 429 / 限流信封 / 5xx / 408 / 网络错误做自适应处理（详见 README 的「自适应限流」与 `src/limiter.mjs`）；
   识别信号：HTTP 429、`Retry-After` / `retry-after-ms`、JSON `code` 为 `RATE_LIMITED`/`RATE_LIMIT_*`（RPM/TPM/CONCURRENCY/DAILY）/`ACCOUNT_RATE_LIMITED`/`REQUEST_BUDGET`/`TOO_MANY_REQUESTS`/`THROTTLED`、文案含「频繁 / 限流 / too many requests / rate limit / throttle / 每分钟请求或 token 上限 / 并发请求数上限 / 当日用量上限」；HTTP 200/401/403 信封同样识别（识别顺序先于认证失效）。
 - 单请求请求体约 3 MiB 上限：超过 `3 MiB - 4 KiB` 主动 413；上游 400「请求有误，请重试；若多次出现请更新应用版本」在接近上限时改写 413。

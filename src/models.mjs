@@ -191,42 +191,71 @@ export function normalizeDesktopModels(payload) {
     if (!isPlainObject(row)) continue
     const id = typeof row.id === 'string' ? row.id.trim() : ''
     if (!isSafeId(id)) continue
-    const outputs = Array.isArray(row.outputTypes)
-      ? row.outputTypes.map((t) => String(t).toLowerCase())
-      : (Array.isArray(row.output_types) ? row.output_types.map((t) => String(t).toLowerCase()) : ['text'])
-    const inputs = Array.isArray(row.inputTypes)
-      ? row.inputTypes.map((t) => String(t).toLowerCase())
-      : (Array.isArray(row.input_types) ? row.input_types.map((t) => String(t).toLowerCase()) : ['text'])
-    const type = outputs.includes('text') ? 'chat' : outputs.includes('image') ? 'image' : outputs.includes('video') ? 'video' : 'chat'
+    const caps = isPlainObject(row.capabilities) ? row.capabilities : {}
+    const lowerList = (value) => (Array.isArray(value) ? value.map((x) => String(x).toLowerCase()) : [])
+    // 真实 2.0.2 /desktop/models 行没有 outputTypes/inputTypes，类型/模态在 capabilities.*_modalities；
+    // 仍兼容旧的 output_types/input_types（测试与早期接口）。
+    const outputs = lowerList(caps.output_modalities ?? row.output_modalities ?? row.outputTypes ?? row.output_types)
+    const inputs = lowerList(caps.input_modalities ?? row.input_modalities ?? row.inputTypes ?? row.input_types)
+    const typeRaw = typeof row.type === 'string' && row.type.trim() !== '' ? row.type.trim().toLowerCase() : 'chat'
+    // 真实视频模型（Seedance）的 type 写成 chat、output_modalities=["video"]；以输出模态为准。
+    const type = outputs.includes('text')
+      ? 'chat'
+      : outputs.includes('image')
+        ? 'image'
+        : outputs.includes('video')
+          ? 'video'
+          : (['chat', 'image', 'video'].includes(typeRaw) ? typeRaw : 'chat')
     const parsed = rateOfName(row.name ?? id)
     const name = parsed.rateText ? `${parsed.name} · ${parsed.rateText}` : parsed.name
-    const canImage = inputs.includes('image')
-    const context = row.contextWindow ?? row.context_length ?? row.context_window ?? row.context_length_tokens
-    const output = row.outputTokenLimit ?? row.max_output_tokens ?? row.max_tokens ?? row.output_token_limit
-    if (type !== 'chat') {
-      models[id] = baseMediaModel({ id, name, type, context, output, canImage, rate: parsed.rate, free: row.is_free === true })
+    const displayMultiplier = Number(row.display_multiplier ?? row.displayMultiplier)
+    const rate = parsed.rate ?? (Number.isFinite(displayMultiplier) && displayMultiplier > 0 ? displayMultiplier : undefined)
+    const canImage = inputs.includes('image') || caps.vision === true
+    const context = Number(row.contextWindow ?? row.context_length ?? row.context_window ?? row.contextWindow ?? row.context)
+    const outputTokens = Number(row.outputTokenLimit ?? row.max_output_tokens ?? row.max_tokens ?? row.output_token_limit)
+    const contextLen = Number.isFinite(context) && context > 0 ? context : undefined
+    const outputLen = Number.isFinite(outputTokens) && outputTokens > 0 ? outputTokens : undefined
+    const imagePricing = isPlainObject(row.image_pricing) ? row.image_pricing : null
+    const tokenPricing = isPlainObject(row.token_pricing) ? row.token_pricing : null
+    const free = row.is_free === true || parsed.rate === 0
+    if (type === 'image' || type === 'video') {
+      models[id] = baseMediaModel({ id, name, type, context: contextLen, output: outputLen, canImage, rate, free })
+      if (imagePricing) models[id].imagePricing = imagePricing
+      if (tokenPricing) models[id].tokenPricing = tokenPricing
       continue
     }
-    const pricing = isPlainObject(row.token_pricing) ? row.token_pricing : null
-    const free = row.is_free === true
+    const effortsRaw = Array.isArray(row.reasoning_efforts)
+      ? row.reasoning_efforts
+      : Array.isArray(caps.reasoning_efforts)
+        ? caps.reasoning_efforts
+        : Array.isArray(row.reasoningEfforts)
+          ? row.reasoningEfforts
+          : undefined
+    const efforts = Array.isArray(effortsRaw) ? effortsRaw.filter((e) => typeof e === 'string' && e !== '') : undefined
+    const defaultEffort = typeof row.default_reasoning_effort === 'string'
+      ? row.default_reasoning_effort
+      : (typeof row.defaultEffort === 'string' ? row.defaultEffort : undefined)
+    const capReasoning = typeof caps.reasoning === 'boolean' ? caps.reasoning : (typeof row.reasoning === 'boolean' ? row.reasoning : undefined)
+    const reasoning = capReasoning === true || (capReasoning === undefined && efforts !== undefined && efforts.length > 0)
+    const toolCall = typeof caps.function_calling === 'boolean' ? caps.function_calling : (row.tool_call !== false)
     models[id] = buildChatModel({
       id,
       name,
-      context,
-      output,
+      context: contextLen,
+      output: outputLen,
       image: canImage,
-      efforts: REASONING_EFFORTS,
-      rate: parsed.rate,
+      efforts: reasoning ? (efforts ?? REASONING_EFFORTS) : [],
+      defaultEffort,
+      rate,
       free,
-      reasoning: true,
-      toolCall: true,
-      protocol: row.protocol,
+      reasoning,
+      toolCall,
     })
-    if (pricing) models[id].tokenPricing = pricing
+    if (tokenPricing) models[id].tokenPricing = tokenPricing
+    if (imagePricing) models[id].imagePricing = imagePricing
   }
   return models
 }
-
 export function hasModels(models) {
   return isPlainObject(models) && Object.keys(models).length > 0
 }

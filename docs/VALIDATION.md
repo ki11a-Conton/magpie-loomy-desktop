@@ -7,7 +7,7 @@
 
 ```powershell
 bun test
-# 80 pass / 0 fail / 549 expect() calls，5 个测试文件（index / limiter / headers / mark / sidecar）
+# 91 pass / 0 fail / 638 expect() calls，6 个测试文件（index / limiter / headers / mark / sidecar / attribution）
 ```
 
 覆盖：插件形状/`config`、提示词清洗（身份句/品牌名/零宽/白名单/tools/auto `loomy_auto`）、桌面登录协议（PKCE/回调/换 Cookie）、积分摘要与三个窗口、
@@ -105,12 +105,12 @@ capabilities 形态、video/image 分类）、反代（chat SSE + `points_consum
 
 ## 7. 未验证 / 已知限制（持续更新）
 
-- 真实 429 的触发阈值与形态；真实图片/视频生成（0.3.0 的图片/视频头与 body profile 基于静态审计，未真实抓包）；未签到当天的真实签到与真实极验；
-- 设备证据：已同意账号的 silent 无头采集已真机跑通；**从未同意/已撤回账号的 403 响应体、交互式同意页未真实触发**；登录种子 `acceptLogin` 未实现/未验证；
-- 工作区/登录/目录/证据的 TLS/HTTP 版本（Bun BoringSSL + h1.1，桌面 Chromium 预期 h2）；模型侧 Node sidecar 仅在系统 Node 24 + undici 7.21 时自动启用；
-- 请求头顺序/大小写：模型经 sidecar 时与 Node 一致；workspace 仍 Bun 排序；安装归因 `channel/visitedId` 未复刻（本机普通安装无值）；
-- chat body 未注入桌面端 harness 的 `<turn_context>`；`/images/edits`、Anthropic `/messages` 未支持；
-- 浏览器登录方式 A/B 的真实交互；`completionToken` 真实响应与 `/auth/desktop/complete` 真机触发；`deviceEvidence` 登录种子；
+- 真实 429 的触发阈值与形态（0.4.0 已在 20/30 并发实测；21–29 并发与精确阈值未定，默认重试恢复路径未真机验证）；真实图片/视频生成（**0.4.0 已真机验证图片生成与 `doubao-seedream-5.5` 改图；其他图片模型改图 400；视频真实创建/轮询/下载未调用**）；未签到当天的真实签到与真实极验；
+- 设备证据：已同意账号的 silent 无头采集已真机跑通；**从未同意/已撤回账号的 403 响应体、交互式同意页未真实触发**；登录种子 `acceptLogin` 已接线并经登录前探针（result 409 EXPIRED）与 mock 测试，真实登录后 delivered/skipped 未验证；
+- 工作区/登录/目录/证据的 TLS/HTTP 版本（Bun BoringSSL + h1.1，桌面 Chromium 预期 h2；工区 h1.1 实测可用）；模型侧 Node sidecar 仅在系统 Node 24 + undici 7.21 时自动启用；
+- 请求头顺序/大小写：模型经 sidecar 时与 Node 一致；workspace 仍 Bun 排序；安装归因已实现（合成 marker 单测），本机普通安装无 CH/VID → 真实 `attributionUsed:false`；
+- chat body 未注入桌面端 harness 的 `<turn_context>`（有意不做）；Anthropic `/messages` 未支持；`/images/edits` 已支持并真机成功（multipart 原样转发，未重写 mask 等字段）；
+- 浏览器登录方式 A/B 的真实交互；`completionToken` 真实响应与 `/auth/desktop/complete` 成功路径；`deviceEvidence` 登录种子真实登录后行为；
 - 极验/风控长期行为与封号风险；`client-features`/analytics 不复刻（无风控消费方/未随包分发）。
 
 ## 8. 深挖升级（0.3.0，2026-12-22，4 个子代理）
@@ -141,7 +141,7 @@ capabilities 形态、video/image 分类）、反代（chat SSE + `points_consum
 - 限流识别扩展：`RATE_LIMIT_RPM/TPM/CONCURRENCY/DAILY`、`ACCOUNT_RATE_LIMITED`、`REQUEST_BUDGET` + 中文文案；HTTP 200/401/403 信封可入冷却。
 - 登录：`authorizeUrl` 严格 query；`completionToken` → `/auth/desktop/complete`（3 次/500ms，失败忽略）；`deviceId/loomyId/loomy_id` fallback + 校验；`model-session` 无 Origin；device-evidence 带 Origin、无 X-Loomy-Client；`loomy_auto` 形状上限（prev 500、attachments 16×128 字符串）。
 - 未改：`client-features`（无消费方/不涉风控）、login-banner/animation、desktop/release、analytics、`<turn_context>`、安装归因（本机为空）、`acceptLogin` 登录种子（未验证）。
-- 测试新增 headers 16 项等；总 **80 pass / 549 expect / 5 files**。
+- 测试新增 headers 16 项等；0.3.0 时 **80 pass / 549 expect / 5 files**；0.4.0 后 **91 pass / 638 expect / 6 files**（见 §9）。
 
 ### 8.4 Node sidecar 传输层（已实现，可选自动降级）
 
@@ -150,3 +150,38 @@ capabilities 形态、video/image 分类）、反代（chat SSE + `points_consum
 - 真实 v0.3.0：sidecar ready 79–83ms，chat 200，stats `requests=1, fallbacks=0`；实际请求头发 `user-agent: node`、`accept: */*`、`accept-encoding: gzip, deflate`、`x-loomy-client: loomy-desktop/2.0.2`、`x-loomy-kernel: pi/1.4.0`、`x-loomy-device-token`、`x-loomy-risk-authorized: true`、带 mark 的 traceparent。
 - 旁证：`Loomy.exe` Node 模式回显确认 Node fetch 默认头顺序与 `accept-encoding: gzip, deflate`（与桌面端旧证据一致；transport 报告中 `br, gzip, deflate` 的差异按本实测修正）。
 - 端点协议实测：两个 Loomy 域名都支持 h2/h1.1；桌面模型=Node h1.1（sidecar 对齐），工作区=Chromium 预期 h2（插件仍 Bun h1.1，残余）。
+
+## 9. 0.4.0 剩余项实测（2026-12-22，3 个子代理 + Lead）
+
+证据：`loomy-re/evidence/{live-image-video,login-seed-probe,rate-limit-live-probe}.md`、`v0.4.0-live-attempts.md`。
+
+### 9.1 真实图片 / 改图 / 视频
+
+- 目录修复与真实验证：真实 `/desktop/models` 行没有 `outputTypes/inputTypes`，只有 `capabilities.*_modalities`；0.4.0 修复 `normalizeDesktopModels` + `display_multiplier` + `image_pricing`/`token_pricing`。真实账号归一化：6 chat / 3 image / 3 video；倍率 1/2/0.5/0.8；图片价格 110/150/185；`spark-x2.6` reasoning=false、`auto` 无档位、`deepseek` 档位/vision 正确。
+- 图片生成：`POST /images/generations` `{model:"Hy-Image-3.5-preview",prompt,n:1}` → 200（12.96s、110 分、PNG 1.93MB）；出站头与 0.3.0 profile 一致（Node 默认 + Client + purpose `image_generate` + Device-ID；无 Kernel/Request-Id/traceparent/证据）。
+- 改图：`POST /images/edits` multipart（model,prompt,n=1,image，64×64 PNG 254B；无 mask 字段）→ `Hy-Image-3.5-preview` / `doubao-seedream-5-lite` 均 400 `model_operation_unsupported`（0 分，字段被接受）；**`doubao-seedream-5.5` 经插件 multipart 原样转发 → 200、11.8s、185 分**（`points_consumed=185`、`usage.credit=185`，返回 data[0].url；出站 `content-type: multipart/form-data; boundary=…`、purpose `image_edit`、Device-ID、Node 默认 + Client）。
+- 视频：`/desktop/models` 无视频价格字段、倍率均 1×、客户端无预估、流水无 video 记录；**未调用 `/videos`**（0 分）。`/videos/{id}/cancel` 已实现并通过单测。
+- 积分：本组总消耗 295 分（生成 110 + 改图 185）；daily 4995→4700；permanent 不变。
+
+### 9.2 登录种子 / acceptLogin / complete 探针
+
+- `startDesktopLogin({})` 真实：200，`{requestId(43), authorizeUrl(仅 request_id), expiresIn:600, deviceEvidence:{version:1, requestId===登录 requestId}}`；首候选带 deviceId（48 位），`deviceIdUsed:true`、`attributionUsed:false`；`deviceEvidenceRequestId` 已返回。
+- 未登录前用现有 Cookie 轮询 login seed 的 `result`：6 次（0→10.7s）全部 **409 `DEVICE_EVIDENCE_EXPIRED`**；同参 `cancel` 也 409。→ 未登录的 seed 不可领取；`acceptLogin` 只能作为登录后的 best-effort。
+- `EvidenceManager.acceptLogin` 实测：合法 43/43 → mode=login、state=collecting、0 次 requests、0 次 launch/open；仅轮询 result；42 位/auth.busy 被忽略；cancel 会发 cancel 并回 empty。mock 测试通过（attribution.test.mjs）。
+- `/auth/desktop/complete` 伪造：合法 43 位 requestId → 409 `DESKTOP_LOGIN_EXPIRED`；非法/非 43 位 → 400 `INVALID_REQUEST`；codeVerifier/completionToken 格式在查库前不单独报 400。插件 `completeDesktopLogin` 映射 `{ok:false,status:409,error:...}`。
+- 授权页：Next.js SPA，无“授权登录”按钮；已登录（authorized）时自动跑隐藏证据组件（`/api/auth/desktop/device-evidence/open|finish|status` + 腾讯图灵盾 SDK；仅 `sessionStorage['loomy-device-consent:<requestId>:<consentVersion>']==='yes'` 才采集，否则 skipped），随后自动回调 `loomy-desktop://auth/callback?...`。带 Cookie 加载会消费登录请求，故未做；真实登录后的 `completionToken`/`complete`/acceptLogin delivered 仍未验证。
+- 插件接线（0.4.0）：`startDesktopLogin` 校验 seed version=1、43 位、与登录 requestId 相等；auto/paste 登录成功后后台 `acceptLogin`；Cookie 粘贴不接。
+
+### 9.3 真实限流探测（20→30 并发）
+
+- 基线 daily 4700 / permanent 11555；50 个 `spark-x2.6`（`stream:false`、`max_tokens:8`、无重试、evidence:null、重试预算 0），W1 20 并发 → **20/20 HTTP 200**（987–1430ms）；间隔 10.5s；W2 30 并发 → **20×200 + 10×429**（429 在 279–659ms 快速返回）。
+- 429 形态：HTTP 429 JSON `error.code=429`（数字）、`type:"rate_limit_error"`、message 「模型服务当前繁忙，请稍候」、`metadata.provider_name="iflytek-spark-loomy-2"`；无 `Retry-After`、无 `x-ratelimit-*`，仅 `x-trace-id`。插件识别为限流、映射 `loomy_rate_limited`、合成 Retry-After 1–2s。
+- 阈值线索：20 并发安全；30 并发 20 成 + 10 拒。与“并发上限≈20”或“短窗口配额≈40 次”均吻合；21–29 未测。limiter：64→35（首 429 降到 32+100ms，后续成功恢复；rateLimitedCount=10）。默认 64 高于观察接受面；如需避免触发 429，可设 `LOOMY_DESKTOP_MAX_CONCURRENCY=20`。
+- 计费：50 逻辑请求实扣 34 分（daily 4700→4666）；40 个成功响应 usage.credit 合计 40；6 个成功 200 未入账（3 次复核至 +353s 未补记）；10 个 429 未扣费。
+
+### 9.4 本轮新增代码/测试（0.4.0）
+
+- `src/attribution.mjs` + 登录候选链（deviceId+attribution → deviceId → attribution → base → without）。
+- `src/workspace.mjs`：`deviceEvidenceRequestId` 校验、`pickDeviceId`、`completeDesktopLogin`、`startDesktopLogin` 返回 attribution/device 使用标记；`src/login.mjs` auto/paste 接 `acceptLogin`；`index.mjs` 传入。
+- `src/proxy.mjs`：`/images/edits`（multipart 原样 + JSON 归一）、`/videos/{id}/cancel`、`readIncomingRequest` 保留原始字节；`src/models.mjs` 真实目录归一化修复。
+- `attribution.test.mjs`（7）+ headers 扩到 19 + index 46；总 **91 pass / 0 fail / 638 expect / 6 files**。

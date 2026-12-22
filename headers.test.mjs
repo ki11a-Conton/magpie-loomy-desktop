@@ -386,3 +386,74 @@ describe('model request header / body fidelity', () => {
     expect(seen[0].body.max_tokens).toBeUndefined()
   })
 })
+
+describe('images/edits + video cancel (0.4.0)', () => {
+  function makeProxy(calls, responder) {
+    const sessions = new SessionManager({ client: { auth: { set: async () => {} }, app: { log: async () => {} } }, fetchImpl: async () => { throw new Error('no workspace') } })
+    const evidence = { headersFor: () => ({ 'X-Loomy-Device-Token': 'v2:test', 'X-Loomy-Risk-Authorized': 'true' }), kick: () => {} }
+    return createModelFetch({ getAuth: async () => baseAuth(), sessions, evidence, log: () => {}, fetchImpl: async (url, init) => {
+      calls.push({ url, headers: new Headers(init.headers), body: init.body, method: init.method })
+      return responder(url, init)
+    } })
+  }
+
+  test('multipart /images/edits is forwarded raw with boundary, purpose=image_edit, evidence; no chat-only headers', async () => {
+    const calls = []
+    const proxyFetch = makeProxy(calls, async () => jsonResponse({ created: 1, data: [{ url: 'https://cdn/edited.png' }], usage: { points_consumed: 3 } }))
+    const form = new FormData()
+    form.append('model', 'doubao-seedream-5.5')
+    form.append('prompt', 'make it blue')
+    form.append('n', '1')
+    form.append('image', new Blob([new Uint8Array([137, 80, 78, 71, 1, 2, 3])], { type: 'image/png' }), 'in.png')
+    const res = await proxyFetch(`${MODEL_BASE}/images/edits`, { method: 'POST', body: form })
+    expect(res.status).toBe(200)
+    expect((await res.json()).data[0].url).toBe('https://cdn/edited.png')
+    const c = calls[0]
+    expect(c.url).toBe(`${MODEL_BASE}/images/edits`)
+    expect(c.headers.get('content-type')).toMatch(/^multipart\/form-data; boundary=/)
+    expect(c.headers.get('x-loomy-request-purpose')).toBe('image_edit')
+    expect(c.headers.get('x-loomy-device-id')).toBeTruthy()
+    expect(c.headers.get('x-loomy-device-token')).toBe('v2:test')
+    expect(c.headers.get('x-loomy-kernel')).toBeNull()
+    expect(c.headers.get('x-loomy-request-id')).toBeNull()
+    expect(c.headers.get('traceparent')).toBeNull()
+    const bytes = c.body instanceof Uint8Array ? c.body : new Uint8Array(await new Response(c.body).arrayBuffer())
+    const text = Buffer.from(bytes).toString('latin1')
+    expect(text).toContain('name="model"')
+    expect(text).toContain('doubao-seedream-5.5')
+    expect(text).toContain('make it blue')
+    expect(text).toContain('filename="in.png"')
+  })
+
+  test('JSON /images/edits normalizes body to {model,prompt,n:1,image}', async () => {
+    const calls = []
+    const proxyFetch = makeProxy(calls, async () => jsonResponse({ data: [{ b64_json: 'AAAA' }] }))
+    const res = await proxyFetch(`${MODEL_BASE}/images/edits`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'doubao-seedream-5.5', prompt: 'edit it', image: 'data:image/png;base64,AAAA', size: '1024x1024', quality: 'high', n: 3 }),
+    })
+    expect(res.status).toBe(200)
+    expect(calls[0].headers.get('x-loomy-request-purpose')).toBe('image_edit')
+    expect(calls[0].headers.get('content-type')).toBe('application/json')
+    expect(JSON.parse(calls[0].body)).toEqual({ model: 'doubao-seedream-5.5', prompt: 'edit it', n: 1, image: 'data:image/png;base64,AAAA' })
+  })
+
+  test('POST /videos/{id}/cancel forwards with only Authorization + Client', async () => {
+    const calls = []
+    const proxyFetch = makeProxy(calls, async () => jsonResponse({ id: 'video-abc', status: 'cancelled', seconds: 8 }))
+    const res = await proxyFetch(`${MODEL_BASE}/videos/video-abc/cancel`, { method: 'POST' })
+    expect(res.status).toBe(200)
+    const body = await res.json()
+    // OpenAI 风格把 Loomy 的 cancelled 映射为 failed；任务 id 保留
+    expect(body.id).toBe('video-abc')
+    expect(['failed', 'cancelled']).toContain(body.status)
+    const h = calls[0].headers
+    expect(calls[0].url).toBe(`${MODEL_BASE}/videos/video-abc/cancel`)
+    expect(h.get('content-type')).toBeNull()
+    expect(h.get('x-loomy-device-token')).toBeNull()
+    expect(h.get('x-loomy-kernel')).toBeNull()
+    expect(h.get('x-loomy-device-id')).toBeNull()
+    expect(h.get('idempotency-key')).toBeNull()
+  })
+})

@@ -73,6 +73,7 @@ export async function startAutoLogin({
   fetchImpl = fetch,
   log = () => {},
   launch = launchBrowser,
+  evidence = null,
 } = {}) {
   const login = await startDesktopLogin({ workspaceBase, fetchImpl })
   const state = { phase: 'starting', message: '正在启动专用登录窗口…', error: '' }
@@ -136,6 +137,7 @@ export async function startAutoLogin({
       let lastCookie = ''
       let lastError = ''
       let failures = 0
+      let seedStarted = false
       try {
         browser = await ensureBrowser()
         while (Date.now() < deadline) {
@@ -160,6 +162,16 @@ export async function startAutoLogin({
               state.phase = 'done'
               state.message = `登录成功：${auth.phone || auth.userId}`
               log(`[loomy-desktop] 浏览器登录成功：${auth.phone || auth.userId}`)
+              if (!seedStarted && evidence?.acceptLogin && login.deviceEvidenceRequestId) {
+                seedStarted = true
+                try {
+                  const cached = evidence.headersFor?.(auth)?.['X-Loomy-Device-Token']
+                  if (!cached) {
+                    evidence.acceptLogin(auth, { requestId: login.deviceEvidenceRequestId, codeVerifier: login.verifier })
+                    log('[loomy-desktop] 已用登录种子 deviceEvidence 启动后台证据轮询（acceptLogin）')
+                  }
+                } catch { /* 不阻塞登录 */ }
+              }
               await sleep(600).catch(() => {})
               return toAuthSuccess(auth)
             } catch (error) {
@@ -184,8 +196,10 @@ export async function startAutoLogin({
 
 /**
  * 粘贴登录令牌式浏览器登录（method: 'code'）。
+ * 若登录请求响应带 deviceEvidence.requestId，登录成功后把 (requestId, login verifier) 交给 EvidenceManager.acceptLogin
+ * 直接轮询 result（桌面端语义：不重新 requests、不开浏览器）。
  */
-export async function startPasteLogin({ workspaceBase = WORKSPACE_BASE, fetchImpl = fetch, log = () => {} } = {}) {
+export async function startPasteLogin({ workspaceBase = WORKSPACE_BASE, fetchImpl = fetch, log = () => {}, evidence = null } = {}) {
   const login = await startDesktopLogin({ workspaceBase, fetchImpl })
   return {
     url: login.authorizeUrl,
@@ -236,6 +250,12 @@ export async function startPasteLogin({ workspaceBase = WORKSPACE_BASE, fetchImp
         },
       })
       log(`[loomy-desktop] 令牌登录成功：${auth.phone || auth.userId}`)
+      if (evidence?.acceptLogin && login.deviceEvidenceRequestId) {
+        try {
+          evidence.acceptLogin(auth, { requestId: login.deviceEvidenceRequestId, codeVerifier: login.verifier })
+          log('[loomy-desktop] 已用登录种子 deviceEvidence 启动后台证据轮询（acceptLogin）')
+        } catch { /* 不阻塞登录 */ }
+      }
       return toAuthSuccess(auth)
     },
   }

@@ -95,7 +95,7 @@ export function toHeaders(input) {
 
 /**
  * 读取 loader.fetch 的入参：可能是 Request，也可能是 URL 字符串 + init。
- * 返回统一结构，body 已读成文本（模型请求都是 JSON）。
+ * 返回统一结构：bodyText（文本，模型 JSON 用）与 bodyBytes（原始字节，multipart 图片改图用）。
  */
 export async function readIncomingRequest(input, init = {}) {
   const url = typeof input === 'string'
@@ -108,19 +108,45 @@ export async function readIncomingRequest(input, init = {}) {
   let rawBody = init?.body
   if (rawBody === undefined && input instanceof Request && method !== 'GET' && method !== 'HEAD') {
     try {
-      rawBody = await input.clone().text()
+      rawBody = await input.clone().arrayBuffer()
     } catch {
       rawBody = undefined
     }
   }
   let bodyText
-  if (typeof rawBody === 'string') bodyText = rawBody
-  else if (rawBody instanceof Uint8Array) bodyText = new TextDecoder().decode(rawBody)
-  else if (rawBody instanceof ArrayBuffer) bodyText = new TextDecoder().decode(new Uint8Array(rawBody))
-  else if (rawBody === undefined || rawBody === null) bodyText = undefined
-  else bodyText = String(rawBody)
+  let bodyBytes
+  let bodyContentType = ''
+  if (rawBody === undefined || rawBody === null) {
+    bodyText = undefined
+    bodyBytes = undefined
+  } else if (typeof rawBody === 'string') {
+    bodyBytes = new TextEncoder().encode(rawBody)
+    bodyText = rawBody
+  } else if (rawBody instanceof Uint8Array) {
+    bodyBytes = rawBody
+    bodyText = new TextDecoder().decode(rawBody)
+  } else if (rawBody instanceof ArrayBuffer) {
+    bodyBytes = new Uint8Array(rawBody)
+    bodyText = new TextDecoder().decode(bodyBytes)
+  } else if (ArrayBuffer.isView(rawBody)) {
+    bodyBytes = new Uint8Array(rawBody.buffer, rawBody.byteOffset, rawBody.byteLength)
+    bodyText = new TextDecoder().decode(bodyBytes)
+  } else if ((typeof FormData !== 'undefined' && rawBody instanceof FormData) || rawBody instanceof URLSearchParams || rawBody instanceof Blob) {
+    // FormData/Blob 需要序列化出 boundary；用 Request 生成原始字节与 Content-Type。
+    try {
+      const serialized = new Request('http://local.invalid/body', { method: 'POST', body: rawBody })
+      bodyBytes = new Uint8Array(await serialized.arrayBuffer())
+      bodyContentType = serialized.headers.get('content-type') || ''
+      bodyText = (rawBody instanceof URLSearchParams) ? new TextDecoder().decode(bodyBytes) : undefined
+    } catch {
+      bodyBytes = undefined
+      bodyText = String(rawBody)
+    }
+  } else {
+    bodyText = String(rawBody)
+  }
   const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined)
-  return { url, method, headers, bodyText, signal }
+  return { url, method, headers, bodyText, bodyBytes, bodyContentType, signal }
 }
 
 /** OpenAI usage.points_consumed → usage.credit（magpie 只认 usage.credit）。 */

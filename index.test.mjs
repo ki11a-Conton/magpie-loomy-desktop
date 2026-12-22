@@ -786,6 +786,59 @@ describe('model catalog', () => {
     expect(models['m-free'].free).toBe(true)
   })
 
+  test('normalizes the real /desktop/models shape: capabilities.*_modalities, display_multiplier, image_pricing, reasoning/tool flags', () => {
+    const models = normalizeDesktopModels({
+      object: 'list',
+      data: [
+        {
+          id: 'spark-x2.6', name: 'Spark X2.6', type: 'chat', protocol: 'openai_chat', context_length: 1048576, max_output_tokens: 131072, display_multiplier: 1,
+          capabilities: { reasoning: false, vision: false, function_calling: true, input_modalities: ['text'], output_modalities: ['text'] },
+          token_pricing: { input_points_per_million_tokens: 225, output_points_per_million_tokens: 900 },
+        },
+        {
+          id: 'deepseek-v4.1-flash-1214', name: 'DeepSeek V4.1 Flash 1214', type: 'chat', reasoning_efforts: ['none', 'low', 'medium', 'high', 'xhigh'], default_reasoning_effort: 'low', display_multiplier: 2,
+          capabilities: { reasoning: true, vision: true, function_calling: true, input_modalities: ['text', 'image'], output_modalities: ['text'] },
+        },
+        {
+          id: 'doubao-seedream-5.5', name: 'doubao-seedream-5.5', type: 'image', display_multiplier: 1,
+          capabilities: { reasoning: false, vision: true, function_calling: false, input_modalities: ['text', 'image'], output_modalities: ['image'] },
+          image_pricing: { points_per_image: 185 },
+        },
+        {
+          id: 'seedance-2-5', name: 'Seedance 2.5', type: 'chat', display_multiplier: 1,
+          capabilities: { reasoning: false, vision: true, function_calling: false, input_modalities: ['text', 'image', 'video', 'audio'], output_modalities: ['video'] },
+        },
+        {
+          id: 'auto', name: '自动', type: 'chat', display_multiplier: 1, context_length: 1048576, max_output_tokens: 393216,
+          capabilities: { vision: true, function_calling: true, input_modalities: ['text', 'image'], output_modalities: ['text'] },
+        },
+      ],
+    })
+    // 修复前：真实行没有 outputTypes → 12 个模型全被归为 chat、rate 全 undefined、image_pricing 丢失
+    expect(models['spark-x2.6'].reasoning).toBe(false)
+    expect(models['spark-x2.6'].variants).toEqual({})
+    expect(models['spark-x2.6'].capabilities.attachment).toBe(false)
+    expect(models['spark-x2.6'].rate).toBe(1)
+    expect(models['spark-x2.6'].tokenPricing.output_points_per_million_tokens).toBe(900)
+    expect(models['deepseek-v4.1-flash-1214'].reasoning).toBe(true)
+    expect(models['deepseek-v4.1-flash-1214'].variants.high.reasoning_effort).toBe('high')
+    expect(models['deepseek-v4.1-flash-1214'].defaultEffort).toBe('low')
+    expect(models['deepseek-v4.1-flash-1214'].rate).toBe(2)
+    expect(models['deepseek-v4.1-flash-1214'].capabilities.attachment).toBe(true)
+    expect(models['doubao-seedream-5.5'].capabilities.output.image).toBe(true)
+    expect(models['doubao-seedream-5.5'].tool_call).toBe(false)
+    expect(models['doubao-seedream-5.5'].imagePricing.points_per_image).toBe(185)
+    expect(models['doubao-seedream-5.5'].rate).toBe(1)
+    // 视频模型 type 写 chat，但 output_modalities=video → video
+    expect(models['seedance-2-5'].capabilities.output.video).toBe(true)
+    expect(models['seedance-2-5'].capabilities.output.text).toBe(false)
+    expect(models['seedance-2-5'].tool_call).toBe(false)
+    // auto：没有 reasoning 标记（capabilities.reasoning 未给）→ 不挂档位；vision 生效
+    expect(models['auto'].variants).toEqual({})
+    expect(models['auto'].reasoning).toBe(false)
+    expect(models['auto'].capabilities.attachment).toBe(true)
+  })
+
   test('fetchModelCatalog prefers /desktop/models (Bearer only, Chromium headers), falls back to /models then offline', async () => {
     const seen = []
     const fetchImpl = async (url, init) => {

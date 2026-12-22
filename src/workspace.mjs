@@ -9,6 +9,7 @@ import {
   REWARD_VERIFICATION_HEADER,
 } from './constants.mjs'
 import { LoomyApiError, parseWorkspaceEnvelope } from './errors.mjs'
+import { readInstallationAttribution as readInstallationAttributionImpl } from './attribution.mjs'
 import { chromiumHeaders } from './desktop-headers.mjs'
 import { readMachineDeviceId as readMachineDeviceIdImpl } from './machine-id.mjs'
 import { clipText, isPlainObject, parseRetryAfterMs, randomToken, sha256Base64url, sleep } from './util.mjs'
@@ -250,8 +251,8 @@ export function createPkce() {
 
 /**
  * POST /api/auth/desktop/requests → {requestId, authorizeUrl, expiresIn}
- * 桌面端会优先带 machineDeviceId（desktop-machine-<sha256("loomy-device:"+MachineGuid)[:32]>）；
- * 服务端回 400 INVALID_REQUEST 时依次回退：带 deviceId → 不带 → 不带 deviceEvidence。
+ * 桌面端候选体顺序（去重）：[deviceId+attribution, deviceId, attribution+base, base(deviceEvidence), without deviceEvidence]；
+ * 只有 400 INVALID_REQUEST/INVALID_PARAM 才回退。attribution 来自安装归因 marker（channel/visitedId，见 attribution.mjs）。
  */
 export async function startDesktopLogin({
   workspaceBase = WORKSPACE_BASE,
@@ -259,7 +260,9 @@ export async function startDesktopLogin({
   clientHeader = CLIENT_HEADER,
   signal,
   deviceId,
+  attribution,
   readMachineDeviceId = readMachineDeviceIdImpl,
+  readInstallationAttribution = readInstallationAttributionImpl,
 } = {}) {
   const base = String(workspaceBase).replace(/\/+$/, '')
   const pkce = createPkce()
@@ -267,6 +270,13 @@ export async function startDesktopLogin({
   if (!machineId && typeof readMachineDeviceId === 'function') {
     try { machineId = String(await readMachineDeviceId() || '').trim() } catch { machineId = '' }
   }
+  let attr = attribution
+  if (attr === undefined && typeof readInstallationAttribution === 'function') {
+    try { attr = readInstallationAttribution() } catch { attr = null }
+  }
+  const attrFields = attr && typeof attr.channel === 'string' && attr.channel
+    ? { channel: attr.channel, ...(typeof attr.visitedId === 'string' && attr.visitedId ? { visitedId: attr.visitedId } : {}) }
+    : null
   const baseBody = {
     clientId: CLIENT_ID,
     redirectUri: REDIRECT_URI,
@@ -276,9 +286,18 @@ export async function startDesktopLogin({
     deviceEvidence: { version: 1 },
   }
   const { deviceEvidence: _evidence, ...withoutEvidence } = baseBody
+  const withDevice = machineId ? { ...baseBody, deviceId: machineId } : null
+  const withAttr = attrFields ? { ...baseBody, ...attrFields } : null
+  const withBoth = machineId && attrFields ? { ...baseBody, deviceId: machineId, ...attrFields } : null
+  const seenBodies = new Set()
   const candidates = []
-  if (machineId) candidates.push({ ...baseBody, deviceId: machineId })
-  candidates.push(baseBody, withoutEvidence)
+  for (const body of [withBoth, withDevice, withAttr, baseBody, withoutEvidence]) {
+    if (!body) continue
+    const key = JSON.stringify(body)
+    if (seenBodies.has(key)) continue
+    seenBodies.add(key)
+    candidates.push(body)
+  }
   const headers = chromiumHeaders({
     Accept: 'application/json',
     'Content-Type': 'application/json',
@@ -287,6 +306,7 @@ export async function startDesktopLogin({
   let response
   let payload
   let data
+  let accepted = null
   for (let i = 0; i < candidates.length; i++) {
     response = await fetchImpl(`${base}/api/auth/desktop/requests`, {
       method: 'POST',
@@ -304,6 +324,7 @@ export async function startDesktopLogin({
     }
     try {
       data = parseWorkspaceEnvelope(payload, response.status).data
+      accepted = candidates[i]
       break
     } catch (error) {
       const code = error?.code || payload?.code
@@ -332,7 +353,23 @@ export async function startDesktopLogin({
   if (parsedUrl.username || parsedUrl.password || parsedUrl.searchParams.size !== 1 || parsedUrl.searchParams.get('request_id') !== requestId) {
     throw new LoomyApiError('Loomy 登录请求响应里的 authorizeUrl 参数不符', { status: response.status, payload })
   }
-  return { requestId, authorizeUrl: parsedUrl.href, expiresIn, ...pkce, deviceIdUsed: Boolean(machineId) }
+  // 桌面端用登录同一个 requestId 作为证据种子（deviceEvidence.requestId 必须等于登录 requestId）。
+  const deviceEvidenceRequestId = isPlainObject(data?.deviceEvidence)
+    && Number(data.deviceEvidence.version) === 1
+    && typeof data.deviceEvidence.requestId === 'string'
+    && TOKEN_RE.test(data.deviceEvidence.requestId)
+    && data.deviceEvidence.requestId === requestId
+    ? data.deviceEvidence.requestId
+    : ''
+  return {
+    requestId,
+    authorizeUrl: parsedUrl.href,
+    expiresIn,
+    ...pkce,
+    deviceIdUsed: Boolean(accepted?.deviceId),
+    attributionUsed: Boolean(accepted?.channel),
+    deviceEvidenceRequestId,
+  }
 }
 
 /** 解析用户粘贴的登录令牌（loomy-desktop://auth/callback?... 或其中片段）。 */

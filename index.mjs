@@ -88,12 +88,12 @@ export function LoomyDesktopAuthPlugin(input = {}) {
       {
         type: 'oauth',
         label: 'Loomy 浏览器登录（自动捕捉登录态）',
-        authorize: async () => startAutoLogin({ workspaceBase: WORKSPACE_BASE, log }),
+        authorize: async () => startAutoLogin({ workspaceBase: WORKSPACE_BASE, log, evidence }),
       },
       {
         type: 'oauth',
         label: 'Loomy 登录令牌粘贴（回调链接）',
-        authorize: async () => startPasteLogin({ workspaceBase: WORKSPACE_BASE, log }),
+        authorize: async () => startPasteLogin({ workspaceBase: WORKSPACE_BASE, log, evidence }),
       },
       {
         type: 'oauth',

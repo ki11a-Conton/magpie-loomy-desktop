@@ -2,6 +2,18 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/)。
 
+## 0.4.0 — 2026-12-22（把“还没做到”尽量做掉）
+
+- **修复真实模型目录归一化（重要）**：真实 `/desktop/models` 行没有 `outputTypes/inputTypes`，插件此前把真实 12 个模型全部误归为 chat、丢失倍率与价格。现在按 `capabilities.output_modalities/input_modalities` 分类，读取 `display_multiplier`（倍率）、`token_pricing`、`image_pricing.points_per_image`、`capabilities.reasoning/function_calling/vision`、`reasoning_efforts`；真实账号验证：6 chat / 3 image / 3 video、倍率 1/2/0.5/0.8、图片价格 110/150/185、`spark-x2.6` 无档位、`deepseek` 档位/vision 正确。
+- **新增 `POST /api/v1/images/edits`**：multipart 原样转发（保留 boundary；桌面字段 `model,prompt,n=1,image|image[]`，purpose `image_edit`，profile images：无 Kernel/Request-Id/traceparent），也支持 JSON 归一；`readIncomingRequest` 保留原始字节；保留上游 400 语义。**真机**：`Hy-Image-3.5-preview`/`doubao-seedream-5-lite` 400 `model_operation_unsupported`（0 分）；**`doubao-seedream-5.5` 经插件 200（185 分、11.8s）**。
+- **新增 `POST /api/v1/videos/{id}/cancel`**：profile videos-get（仅 Authorization + Client，无证据/Kernel/traceparent），OpenAI 风格映射；真实视频创建仍因成本不明确未调用（0 分）。
+- **安装归因**：新增 `src/attribution.mjs`（Windows `%ProgramData%\Loomy\installer-filename-v2` UTF-16LE、mac `~/Downloads` 最新 7 天 dmg）；登录候选顺序改为 `deviceId+attribution → deviceId → attribution+base → base → without`（400 `INVALID_REQUEST/INVALID_PARAM` 才回退）；本机普通安装无 CH/VID → `attributionUsed:false`；`LOOMY_EXE` / `LOOMY_MAC_DOWNLOAD_SCAN` 控制。
+- **登录种子 acceptLogin（best-effort）**：`startDesktopLogin` 解析 `deviceEvidence:{version:1, requestId}` 并校验等于登录 requestId/43 位；auto/paste 登录成功后后台调用 `EvidenceManager.acceptLogin`（不重新 requests、不开浏览器、失败静默）；Cookie 粘贴不接。真实探针：未登录前 result 409 `DEVICE_EVIDENCE_EXPIRED`；`/auth/desktop/complete` 伪造 43 位 → 409 `DESKTOP_LOGIN_EXPIRED`、非法 → 400 `INVALID_REQUEST`；授权页已登录会隐藏采集证据并自动回调（带 Cookie 加载会消费登录请求，未执行；真实登录后的 delivered 仍未验证）。
+- **真实 429 探测**：20 并发 `spark-x2.6` 20/20 成功；30 并发 20×200 + 10×429（快速拒绝，无 Retry-After/x-ratelimit 头，`error.code=429/type=rate_limit_error/模型服务当前繁忙`）；插件识别/映射正确，limiter 64→35；阈值线索并发≈20 或短窗口≈40 次；实扣 34 分（40 个成功 usage 合计 40，6 个未入账）。建议可用 `LOOMY_DESKTOP_MAX_CONCURRENCY=20` 避免触发。
+- **测试**：新增 `attribution.test.mjs`（7）与 headers 的 edits/cancel 等；`bun test` **91 pass / 0 fail / 638 expect / 6 files**。
+- **真实消费**：本轮 295 分图片（生成 110 + 改图 185）+ 限流探测 34 分；daily 4995→4666，permanent 11555 不变。
+- **仍未做到**：真实视频创建/轮询/下载（成本不明确）、fresh/撤回账号 403 consent 与交互式同意页、真实登录成功路径（completionToken/complete/acceptLogin delivered）、工作区 Chromium h2、`<turn_context>`（有意不做）、真实 Geetest、安装归因 CH/VID 真机（仅合成 marker 测试）。
+
 ## 0.3.0 — 2026-12-22（深挖升级）
 
 四个并行子代理深挖后落地（报告在仓库外 `loomy-re/evidence/`）：

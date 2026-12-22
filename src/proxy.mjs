@@ -704,6 +704,30 @@ export function createModelFetch({
     return mapped.signInExpired ? signInExpiredResponse() : mapped.response
   }
 
+  async function finishImageResponse({ response, requestBytes, signal, label }) {
+    const localImages = takeLocal(response)
+    if (localImages) return localImages
+    const text = await response.text().catch(() => '')
+    if (response.status === 401 || authDeadFromEnvelopeText(text)) return signInExpiredResponse()
+    if (!response.ok) {
+      const sizeMapped = mapSizeRefusal(response.status, text, requestBytes)
+      if (sizeMapped) return sizeMapped
+      const mapped = errorFromEnvelopeText(response.status, text)
+      return mapped.signInExpired ? signInExpiredResponse() : mapped.response
+    }
+    const payload = safeJsonParse(text)
+    const envelope = parseLegacyEnvelope(payload)
+    if (isPlainObject(payload) && payload.code !== undefined && !envelope.ok) {
+      if (envelope.code === AUTH_ERROR_CODE) return signInExpiredResponse()
+      return providerErrorResponse(502, `Loomy 拒绝了图片请求：${envelope.message}（code=${envelope.code}）`)
+    }
+    if (isPlainObject(payload)) enrichPointsJson(payload)
+    return new Response(isPlainObject(payload) ? JSON.stringify(payload) : text, {
+      status: response.status,
+      headers: { 'content-type': response.headers.get('content-type') || 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+    })
+  }
+
   async function handleImages({ authRef, bodyText, signal }) {
     const base = String(authRef.modelBaseUrl || MODEL_BASE).replace(/\/+$/, '')
     let req
@@ -735,27 +759,66 @@ export function createModelFetch({
       signal,
       label: 'images',
     })
-    const localImages = takeLocal(response)
-    if (localImages) return localImages
-    const text = await response.text().catch(() => '')
-    if (response.status === 401 || authDeadFromEnvelopeText(text)) return signInExpiredResponse()
-    if (!response.ok) {
-      const sizeMapped = mapSizeRefusal(response.status, text, requestBytes)
-      if (sizeMapped) return sizeMapped
-      const mapped = errorFromEnvelopeText(response.status, text)
-      return mapped.signInExpired ? signInExpiredResponse() : mapped.response
+    return finishImageResponse({ response, requestBytes, signal, label: 'images' })
+  }
+
+  /**
+   * POST /api/v1/images/edits（桌面端改图是 multipart FormData：model,prompt,n=1,image|image[]，可选 mask/size 等；purpose=image_edit）。
+   * 插件优先原样转发 multipart（保留 boundary 与字段）；也接受 JSON 入参并归一为 {model,prompt,n:1,image?}。
+   */
+  async function handleImageEdits({ authRef, incoming }) {
+    const base = String(authRef.modelBaseUrl || MODEL_BASE).replace(/\/+$/, '')
+    const signal = incoming.signal
+    const rawType = String(incoming.headers.get('content-type') || incoming.bodyContentType || '').trim()
+    const lowerType = rawType.toLowerCase()
+    if (lowerType.startsWith('multipart/form-data')) {
+      const bytes = incoming.bodyBytes
+      if (!bytes || bytes.byteLength === 0) return providerErrorResponse(400, '改图请求缺少 multipart 内容')
+      if (bytes.byteLength > MODEL_BODY_CAP) return bodyTooLargeResponse(bytes.byteLength)
+      if (!/^multipart\/form-data;\s*boundary=/i.test(rawType)) return providerErrorResponse(400, '改图请求的 multipart Content-Type 缺少 boundary')
+      const { response } = await sendAuthorized({
+        authRef,
+        url: `${base}/images/edits`,
+        method: 'POST',
+        body: bytes,
+        purpose: 'image_edit',
+        chat: false,
+        profile: 'images',
+        headersExtra: { extra: { 'Content-Type': rawType } },
+        signal,
+        label: 'images.edits',
+      })
+      return finishImageResponse({ response, requestBytes: bytes.byteLength, signal, label: 'images.edits' })
     }
-    const payload = safeJsonParse(text)
-    const envelope = parseLegacyEnvelope(payload)
-    if (isPlainObject(payload) && payload.code !== undefined && !envelope.ok) {
-      if (envelope.code === AUTH_ERROR_CODE) return signInExpiredResponse()
-      return providerErrorResponse(502, `Loomy 拒绝了图片请求：${envelope.message}（code=${envelope.code}）`)
+    if (lowerType.startsWith('application/json') || (!lowerType && incoming.bodyText)) {
+      let req
+      try { req = JSON.parse(incoming.bodyText ?? '') } catch { return providerErrorResponse(400, '改图请求体不是 JSON') }
+      if (!isPlainObject(req)) return providerErrorResponse(400, '改图请求体不是 JSON 对象')
+      const out = { model: req.model, prompt: req.prompt, n: 1 }
+      const ref = req.image ?? req.images
+      if (typeof ref === 'string' && ref.trim() !== '') out.image = ref
+      else if (Array.isArray(ref)) {
+        const refs = ref.filter((x) => typeof x === 'string' && x.trim() !== '')
+        if (refs.length > 0) out.image = refs.length === 1 ? refs[0] : refs
+      }
+      for (const k of Object.keys(out)) if (out[k] === undefined) delete out[k]
+      const payloadBody = JSON.stringify(out)
+      const requestBytes = Buffer.byteLength(payloadBody)
+      if (requestBytes > MODEL_BODY_CAP) return bodyTooLargeResponse(requestBytes)
+      const { response } = await sendAuthorized({
+        authRef,
+        url: `${base}/images/edits`,
+        method: 'POST',
+        body: payloadBody,
+        purpose: 'image_edit',
+        chat: false,
+        profile: 'images',
+        signal,
+        label: 'images.edits',
+      })
+      return finishImageResponse({ response, requestBytes, signal, label: 'images.edits' })
     }
-    if (isPlainObject(payload)) enrichPointsJson(payload)
-    return new Response(isPlainObject(payload) ? JSON.stringify(payload) : text, {
-      status: response.status,
-      headers: { 'content-type': response.headers.get('content-type') || 'application/json; charset=utf-8', 'cache-control': 'no-store' },
-    })
+    return providerErrorResponse(400, '改图请求需要 multipart/form-data 或 application/json')
   }
 
   async function handleVideo({ authRef, method, pathname, bodyText, signal }) {
@@ -781,6 +844,28 @@ export function createModelFetch({
       const local = takeLocal(response)
       if (local) return local
       return videoTaskResponse(response, 'create')
+    }
+    if (method === 'POST' && /\/videos\/[^/]+\/cancel$/.test(pathname)) {
+      const id = decodeURIComponent(/\/videos\/([^/]+)\/cancel$/.exec(pathname)?.[1] ?? '')
+      if (!VIDEO_ID.test(id)) return providerErrorResponse(404, `不是 Loomy 的视频任务：${clipText(id, 200)}`)
+      const { response } = await sendAuthorized({
+        ...common,
+        url: `${base}/videos/${encodeURIComponent(id)}/cancel`,
+        method: 'POST',
+        profile: 'videos-get',
+        label: 'video.cancel',
+      })
+      const localCancel = takeLocal(response)
+      if (localCancel) return localCancel
+      const raw = await response.text().catch(() => '')
+      if (response.status === 401 || authDeadFromEnvelopeText(raw)) return signInExpiredResponse()
+      if (!response.ok) {
+        const mapped = errorFromEnvelopeText(response.status, raw)
+        return mapped.signInExpired ? signInExpiredResponse() : mapped.response
+      }
+      const task = safeJsonParse(raw)
+      if (isPlainObject(task) && typeof task.id === 'string' && VIDEO_ID.test(task.id)) return Response.json(asOpenAIVideo(task))
+      return new Response(raw, { status: response.status, headers: { 'content-type': response.headers.get('content-type') || 'application/json; charset=utf-8', 'cache-control': 'no-store' } })
     }
     if (method === 'GET' && asked) {
       const id = decodeURIComponent(asked[1])
@@ -809,7 +894,7 @@ export function createModelFetch({
       if (localGet) return localGet
       return videoTaskResponse(response, 'get', id)
     }
-    return providerErrorResponse(404, '视频接口只支持 POST /videos、GET /videos/{id}、GET /videos/{id}/content')
+    return providerErrorResponse(404, '视频接口只支持 POST /videos、POST /videos/{id}/cancel、GET /videos/{id}、GET /videos/{id}/content')
   }
 
   async function videoTaskResponse(response, mode, wantId) {
@@ -893,13 +978,17 @@ export function createModelFetch({
     if (/images\/generations$/.test(pathname)) {
       return handleImages({ authRef: auth, bodyText, signal })
     }
-    if (/\/videos(?:\/[^/]+(?:\/content)?)?$/.test(pathname) || /\/videos$/.test(pathname)) {
+    if (/images\/edits$/.test(pathname)) {
+      if (method !== 'POST') return providerErrorResponse(404, '图片改图只支持 POST /images/edits')
+      return handleImageEdits({ authRef: auth, incoming })
+    }
+    if (/\/videos(?:\/[^/]+(?:\/(?:content|cancel))?)?$/.test(pathname) || /\/videos$/.test(pathname)) {
       return handleVideo({ authRef: auth, method, pathname, bodyText, signal })
     }
     if (/\/models$/.test(pathname) && method === 'GET') {
       return handleModels({ authRef: auth, signal })
     }
-    return providerErrorResponse(404, `Loomy Agent 反代只支持 chat completions、image generations、videos（收到 ${clipText(method + ' ' + relative, 120)}）`)
+    return providerErrorResponse(404, `Loomy Agent 反代只支持 chat completions、image generations/edits、videos（收到 ${clipText(method + ' ' + relative, 120)}）`)
   }
 }
 
