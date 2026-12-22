@@ -114,6 +114,7 @@ magpie plugin add .\magpie-loomy-desktop-free
 | free（虚拟） | `loomy-free` —— 0 积分全量 chat（purpose `assistant.completion` → spark-x2.6，自动关闭思考）；`loomy-free-qwen` —— 0 积分全量 chat（purpose `assistant.asr-correct` → qwen3.8-flash） |
 
 - 两个免费模型由插件加在真实目录之后（`withFreeModel`）；线上目录拉取失败时，兜底目录也包含它们。普通模型遇 402 / `POINTS_*` / 积分不足会自动回退：先走免费 purpose 全量 chat（spark-x2.6），失败再回退 legacy 免费补全（默认开；`LOOMY_DESKTOP_FREE_FALLBACK=0` 关闭）。
+- 免费额度限制（2026-12-22 实测）：免费 purpose 有**每日免费次数**（按账号独立，spark/qwen 的免费 purpose 共享；用尽后上游返回 429「今日免费次数已用完，请明天再试」，北京时间 0 点重置；实测主账号在本次约 741 次 qwen 免费成功 + 当日更早调用后耗尽，具体上限数值服务端未暴露、未精确测出）。另有**短时 90 次/60 秒/账号**限流（429「请求过于频繁，请稍后再试」，Retry-After 4–60s）。免费次数用尽后付费积分不能绕过；插件立即返回 400 `loomy_free_calls_exhausted`（不重试、不进入账号冷却、不影响同账号付费模型）。
 - 免费 purpose 实测（2026-12-22）：短问答与长任务（spark 3505 字 / 2379 tokens、qwen 2901 字正文 / 3365 tokens）均 `points_consumed=0`、余额不变、by-chat 无流水；21 分钟观测未见延时扣分。spark-x2.6 默认会把 max_tokens 花在 reasoning 上，插件自动附加 `enable_thinking:false`、`thinking:{type:"disabled"}`、`chat_template_kwargs:{enable_thinking:false}`、`reasoning:{effort:"off"}`、`reasoning_effort:"none"`。
 - legacy 免费补全（仅在 purpose 通道失败时兜底）：`continue` 每次约 15 completion_tokens、`points_consumed:0`，返回 `NO_SUGGESTION` 停止，分段续写默认 8 段（`LOOMY_FREE_MAX_SEGMENTS`，上限 256）。
 
