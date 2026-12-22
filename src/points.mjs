@@ -116,6 +116,9 @@ export function classifyCheckinError(error) {
     if (isAuthError(error)) {
       return { kind: 'auth-expired', message: 'Loomy 登录态已失效，请重新登录' }
     }
+    if (error.code === 'DEVICE_EVIDENCE_CONSENT_REQUIRED') {
+      return { kind: 'consent-required', message: `Loomy 要求同意设备证据采集：${clipText(error.message, 160)}` }
+    }
     const text = `${error.code} ${error.message}`
     if (error.status === 403 || /DEVICE_EVIDENCE|RISK|设备证据|安全验证/i.test(text)) {
       if (/^FREE_REWARD/.test(error.code)) return { kind: 'failed', message: error.message }
@@ -272,12 +275,29 @@ export function createPointsService({
     }
   }
 
-  async function claimWithEvidence({ auth, client, businessDate, verificationId, allowEvidence, expectedAvailable, signal }) {
-    const cachedHeaders = evidence?.headersFor(auth) ?? {}
-    let result = await submitDailyCheckIn({ client, businessDate, verificationId, evidenceHeaders: cachedHeaders, expectedAvailable, signal })
-    if (result.kind === 'evidence-required' && allowEvidence && evidence) {
-      log('[loomy-desktop] 签到被风控要求设备证据，开始采集（会打开浏览器）')
-      const headers = await evidence.ensure(auth, { signal, timeoutMs: 150_000 })
+  /**
+   * 签到 + 设备证据：
+   *  1. 先用 headersForGrant（奖励路径语义：缓存 → 触发 silent 并等待；不弹可见浏览器）；
+   *  2. 若被 403 要求同意，允许交互时（手动签到 / 用户已在验证流程）才打开系统默认浏览器完成同意；
+   *  3. 自动签到不自动弹浏览器，直接提示用户手动点「立即签到」。
+   */
+  async function claimWithEvidence({ auth, client, businessDate, verificationId, allowEvidence, allowInteractive = false, expectedAvailable, signal }) {
+    let evidenceHeaders = evidence?.headersFor ? evidence.headersFor(auth) : {}
+    if (allowEvidence && evidence?.headersForGrant) {
+      try {
+        evidenceHeaders = await evidence.headersForGrant(auth, { timeoutMs: 12_000, signal })
+      } catch { /* 保持缓存头 */ }
+    }
+    let result = await submitDailyCheckIn({ client, businessDate, verificationId, evidenceHeaders, expectedAvailable, signal })
+    if ((result.kind === 'evidence-required' || result.kind === 'consent-required') && allowEvidence && evidence) {
+      let headers = evidenceHeaders
+      if (!headers?.['X-Loomy-Device-Token'] && evidence.headersForGrant && evidenceHeaders?.['X-Loomy-Device-Token'] === undefined) {
+        try { headers = await evidence.headersForGrant(auth, { timeoutMs: 12_000, signal }) } catch { /* ignore */ }
+      }
+      if (!headers?.['X-Loomy-Device-Token'] && allowInteractive && evidence.ensureInteractive) {
+        log('[loomy-desktop] 签到被要求完成设备证据同意，打开浏览器等待确认')
+        headers = await evidence.ensureInteractive(auth, { signal, timeoutMs: 120_000 })
+      }
       if (headers && headers['X-Loomy-Device-Token']) {
         result = await submitDailyCheckIn({ client, businessDate, verificationId, evidenceHeaders: headers, expectedAvailable, signal })
       }
@@ -305,6 +325,7 @@ export function createPointsService({
           businessDate: today,
           verificationId: challenge.verificationId,
           allowEvidence: true,
+          allowInteractive: true,
           expectedAvailable,
         })
         if (retried.kind === 'claimed' || retried.kind === 'done') {
@@ -347,7 +368,7 @@ export function createPointsService({
       }
       const expectedAvailable = summary.dailyCheckIn?.status === 'available'
       const result = await claimWithEvidence({
-        auth, client, businessDate: today, allowEvidence: true, expectedAvailable, signal,
+        auth, client, businessDate: today, allowEvidence: true, allowInteractive: false, expectedAvailable, signal,
       })
       if (result.kind === 'claimed') {
         return { outcome: 'claimed', credit: result.amount ?? undefined, message: result.message }
@@ -370,10 +391,10 @@ export function createPointsService({
           message: '今日签到需要安全验证（极验 Geetest）：请到 magpie 的 Loomy Agent 账号卡片上点「立即签到」完成验证',
         }
       }
-      if (result.kind === 'evidence-required') {
+      if (result.kind === 'evidence-required' || result.kind === 'consent-required') {
         return {
           outcome: 'failed',
-          message: `今日签到被风控拦截：${result.message}。请点账号卡片上的「立即签到」重试（会打开浏览器完成设备证据采集）`,
+          message: `今日签到被风控要求设备证据（${result.message}）。请点账号卡片上的「立即签到」完成设备证据同意`,
         }
       }
       return { outcome: 'failed', message: result.message || '签到失败' }
@@ -403,7 +424,7 @@ export function createPointsService({
     }
     const expectedAvailable = summary.dailyCheckIn?.status === 'available'
     const result = await claimWithEvidence({
-      auth, client, businessDate: today, allowEvidence: true, expectedAvailable,
+      auth, client, businessDate: today, allowEvidence: true, allowInteractive: true, expectedAvailable,
     })
     if (result.kind === 'claimed') {
       return { message: `${result.message}（每日积分 ${summary.daily !== null ? summary.daily : '?'}）`, credit: result.amount ?? undefined }

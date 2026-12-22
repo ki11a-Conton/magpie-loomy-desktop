@@ -21,6 +21,9 @@
     并可能带 `installationAttribution.channel/visitedId`；服务端 400 `INVALID_REQUEST` 时依次回退（带 deviceId → 不带 → 不带 deviceEvidence）。
   - `desktop/token` body：`{requestId, code, codeVerifier, clientId, redirectUri}`。
   - 登录请求走 `session.fetch`（Chromium 头）：`Accept: application/json`、`Content-Type: application/json`、`X-Loomy-Client: loomy-desktop/2.0.2`（无 Origin）。
+  - `authorizeUrl` 严格校验：origin/路径匹配、无用户名密码、query 只有 `request_id` 且等于本次 requestId（桌面端 `SD()`）。
+  - token 响应若带 43 位 `completionToken`，桌面端会 `POST /api/auth/desktop/complete {requestId, codeVerifier, completionToken}`（3 次 / 500ms / 5s 超时，失败忽略）；插件已实现。
+  - `desktop/requests` 真实响应带 `deviceEvidence:{version:1, requestId}`；桌面端登录成功后交给 `DeviceEvidenceService.acceptLogin` 直接轮询 result（不重新 requests、不开浏览器）。**插件未实现该 login 种子模式**（未真机验证授权页是否 deliver）。
 - 登录态交换：`GET /api/workspace/auth/me`（userId / phone 等）→ `POST /api/workspace/auth/model-session` →
   `{session, baseUrl, expiresAt, deviceId?}`。session 约 32 字符，有效期约 14 天；临近过期/401/业务码 `100002` 时用 Cookie 重换。
 - 三种登录方式（浏览器自动捕捉 / 粘贴回调令牌 / 粘贴 Cookie）最终等价于同一套 `loomy_web_session` + `model-session`。
@@ -45,7 +48,9 @@
 - `X-Loomy-Request-Id: <uuid>`
 - `ChatId`（同会话恒定）、`TurnId`、`MsgId`、`traceparent: 00-<32hex>-<16hex>-01`
 - `X-Loomy-Device-ID: desktop-<uuid>`；设备证据有效时 `X-Loomy-Device-Token: v2:…` + `X-Loomy-Risk-Authorized: true`
-- **没有** `X-Loomy-Request-Purpose`（chat 不带；图片/视频等用途才带）
+- **没有** `X-Loomy-Request-Purpose`（chat 不带；**只有图片** `image_generate`/`image_edit` 带，视频 2.0.2 不存在 `video_generate`）
+- 端点 profile（2026-12-22 表面审计）：chat 全量头；images 仅 `purpose=image_generate` + `Device-ID` + 证据（无 Kernel/Request-Id/traceparent），body 仅 `{model,prompt,n:1,image?}`；videos create 仅 `Idempotency-Key` + 证据（无 purpose/Kernel/Request-Id/traceparent/Device-ID）；视频 GET 仅 Authorization + Client。
+- 证据头：仅 **POST 且命中 `MODEL_EVIDENCE_PATHS`** 才附缓存证据并触发 silent 预热（`noteExecution` 语义）；GET 视频/内容、models、cancel 不附不触发。
 
 真实桌面端 chat body 字段：`model, messages, stream, stream_options:{include_usage:true}, store:false, max_completion_tokens, tools, loomy_auto`。
 其中 `loomy_auto: {user_text, prev_user_text, attachments}` 只用于 `model:auto`。
@@ -61,9 +66,12 @@
 
 - 工作区请求（`GT` 客户端）：`X-Loomy-Client` + Cookie；POST 带 `Origin: https://loomy.xunfei.cn`；不带 Accept（由 Chromium 默认）；
   只有 `points/daily-check-in` 等奖励路径（`points/(first-login|daily-check-in|activation|redemption-codes/redeem)`、`onboarding/tasks/complete`、`pet-work/rewards`）才附 `X-Loomy-Device-Token` + `X-Loomy-Risk-Authorized`（`headersForGrant`），其余 POST 会删掉 `X-Loomy-Reward-Verification`。
+  - `auth/model-session` 走 AuthClient：带 `X-Loomy-Client`、**无 Origin**（插件已对齐）；device-evidence 五个 op **带 Origin、不带 X-Loomy-Client**（插件已对齐）。
 - 登录 POST 没有 Origin；模型请求**没有** `Accept: text/event-stream`（用默认 `*/*`）。
+  - `Loomy.exe` Node 模式回显确认：Node 24 fetch 默认顺序为 `host, connection, <显式头>, accept, accept-language, sec-fetch-mode, user-agent, accept-encoding: gzip, deflate`。
 - 插件在 Bun（`User-Agent: Bun/1.5.0`、`Accept-Encoding: gzip, deflate, br, zstd`、无 `Accept-Language`/`Sec-Fetch-*`）下显式设置上面的头（`src/desktop-headers.mjs`）。
-- 残余差异：Bun 的 TLS（BoringSSL）与 Node（OpenSSL）/Chromium 不同（JA3：Node `d67b0948…`、Bun `1523504b…`）；Bun fetch 会按名称排序请求头；`traceparent` native mark 无法在 Loomy 进程外生成。
+- 模型请求传输：`LOOMY_DESKTOP_MODEL_TRANSPORT=auto`（默认）且发现 Node 24 + undici 7.21 时，经本机 Node sidecar 发出（TLS/JA3 与 Node 24 完全一致：`d67b0948…`，HTTP/1.1、头顺序保留）；否则/失败回退 Bun fetch。workspace/登录/目录/证据仍走 Bun。
+- 残余差异：工作区/登录/目录/证据在 Bun 是 BoringSSL + HTTP/1.1（桌面 Chromium 是 HTTP/2 + Chromium JA4）；无 Node 时模型也回退 Bun（JA3 `1523504b…`）。`traceparent` mark 已实现（见下）。
 
 插件实现：
 
@@ -72,9 +80,13 @@
   - `max_tokens` 统一归一成 `max_completion_tokens`（与桌面端一致），不再发送 `max_tokens`。
   - 流式默认 `stream_options:{include_usage:true}`；统一 `store:false`；`model:auto` 时自动从消息生成 `loomy_auto`。
   - 系统消息里的第三方编码代理身份句和品牌名会被中性化（`LOOMY_DESKTOP_PROMPT_CLEAN=0` 可关闭）；所有消息去零宽/控制字符；空 `tools` 删除；用户正文与工具调用不改写。
-- `traceparent` 的 native mark：真实桌面端 `parent-id = 随机 8 位 + mark 8 位`，`mark = native.mark(minute, method, path, sha256(body[:65536])[:32], random8, sha256(session))`；
-  native 模块仅在 Loomy 自己的 Electron 进程内启用（独立 Node/Bun 下 `hasMark=false`、`mark()` 返回空），**插件不伪造 mark**，发送普通 traceparent。
+- `traceparent` 的 native mark（0.3.0 已还原）：`parent-id = random8 + mark8`；
+  `H1 = HMAC-SHA256(K, ASCII(sha256(session).hex))`，`M = "lm1\n" + decimal(minute) + "\n" + METHOD + "\n" + PATH + "\n" + DIGEST + "\n" + random8`，
+  `mark = hex(HMAC-SHA256(H1, M)[0:4])`；`K = 2aa2990d…`（2.0.2 内嵌，版本绑定）；`DIGEST = sha256(utf8(body 截 65536 字节))[:32]`（GET 无 body 用空串摘要）；
+  `PATH` 从第一个 `/api/` 起；分钟数用响应 `Date` 头 +500ms 校正。仅 `CLIENT_VERSION=2.0.2` 的 chat 启用；失败/版本不符回退普通 traceparent。
+  native 门控本身要求 exe 名 `Loomy.exe` + 原路径 `.node`，但纯 JS 复刻不需要该门控（与 native 43/43 对拍一致）；`LOOMY_DESKTOP_CLIENT_MARK=0` 关闭。
 - 端点：chat `POST /api/v1/chat/completions`（SSE 透传，`usage.points_consumed` → `usage.credit`）；images `POST /api/v1/images/generations`；videos `POST /api/v1/videos`、`GET /api/v1/videos/{id}`、`GET /api/v1/videos/{id}/content`。
+- 登录：`completionToken` → `/api/auth/desktop/complete`；设备 ID 取 `deviceId ?? loomyId ?? loomy_id` 并校验格式。
 
 ## 5. 积分与签到
 
@@ -87,17 +99,21 @@
 
 ## 6. 设备证据（腾讯图灵盾）
 
-- `POST /api/workspace/device-evidence/requests {codeChallenge}` → `{requestId, openUrl, expiresIn}`；
-- 浏览器打开 `openUrl`（需在页面上点「我同意腾讯图灵盾 SDK…」）；插件轮询 `POST /api/workspace/device-evidence/result {requestId, codeVerifier}`，
-  状态 `waiting|collecting|ready|delivered|skipped|failed|cancelled|expired|completed`；`delivered` 时返回 `{deviceToken, completionToken, consentVersion, sdkVersion, remainingMs}`；
-- `POST /api/workspace/device-evidence/complete {requestId, codeVerifier, completionToken}`；之后对风控白名单 POST 附 `X-Loomy-Device-Token` / `X-Loomy-Risk-Authorized: true`；
-- 失败/超时则不带这两个头照常发请求（与桌面端一致）；`LOOMY_DESKTOP_AUTO_EVIDENCE=0` 关闭聊天触发的自动采集，`LOOMY_DESKTOP_EVIDENCE_MANUAL=1` 只打印链接。
+- `POST /api/workspace/device-evidence/requests {clientId, version:1, codeChallengeMethod:'S256', codeChallenge, silent?}` → `{requestId, openUrl, expiresIn}`；`openUrl` 必须匹配 `https://loomy.xunfei.cn/auth/desktop/device-evidence?request_id=<43位>#launch_ticket=<43位>`。
+- **silent 首试（0.3.0）**：`requests {silent:true}` → 无头/隐藏 Chromium 加载 `openUrl`（独立临时 profile，不注入 Cookie，不点任何按钮；桌面端 `show:false` + 内存 partition 的等价物）→ 2s 轮询 `result` → `delivered` → `complete`。
+  - 对已同意过的账号实测 5.6–7.9s 拿到 `deviceToken`（`v2:` 前缀，287–311 字符）、`completionToken`（43 位）、`remainingMs≈1672–1676s`；页面自动显示「设备资料已提交」，无同意按钮。
+  - 仅 silent `requests` 不开页面只会一直 `waiting`；silent 页面必须真实加载。从未同意/已撤回账号预期 403 `DEVICE_EVIDENCE_CONSENT_REQUIRED`（未真实触发）→ 30 分钟冷却（focus 缩短 60s），此时才回退系统默认浏览器交互式同意页（手动签到/用户主动；自动签到只提示）。
+- 状态：`waiting|collecting|ready|delivered|skipped|failed|cancelled|expired|completed`；`delivered` 校验 `deviceToken` ASCII≤16384、`completionToken` 43 位、`consentVersion=tencent-h5-20261125-v2`、`sdkVersion` 白名单、`remainingMs`。
+- TTL/lead：TTL≤1680s；`lead = min(3min + rand·3min, 剩余寿命/2)`；单调时钟；墙钟漂移>5s 失效；身份绑定 userId/authGeneration/consentVersion；同 token 续期不延长旧 deadline；`ages` 记录。
+- 退避：`[15s,30s,60s,120s,300s,600s]`；429 尊重 `Retry-After`（min 2s/默认 60s）；轮询连续 4 次失败才放弃；仅 `POST + gU` 附缓存证据；`headersForGrant` 触发 silent 并最多等 12s（桌面 5s；插件另起 Chrome 冷启动较慢）。
+- 失败/超时则不带这两个头照常发请求；`LOOMY_DESKTOP_EVIDENCE_SILENT=0` 关闭 silent，`LOOMY_DESKTOP_AUTO_EVIDENCE=0` 关闭模型请求后台预热，`LOOMY_DESKTOP_EVIDENCE_MANUAL=1` 不开任何浏览器只打印链接。
+- 登录种子 `acceptLogin`（复用登录 requestId）未实现；`withdraw` 未暴露。
 
 ## 7. 限流与请求体上限
 
 - 正常响应没有 `x-ratelimit-*` / `Retry-After` 头（真实账号实测）；限流阈值未知（≤15 并发 `spark-x2.6` 小请求未触发）。
 - 插件对 429 / 限流信封 / 5xx / 408 / 网络错误做自适应处理（详见 README 的「自适应限流」与 `src/limiter.mjs`）；
-  识别信号：HTTP 429、`Retry-After` / `retry-after-ms`、JSON `code` 为 `RATE_LIMITED`/`429`/`TOO_MANY_REQUESTS`/`THROTTLED`、文案含「频繁 / 限流 / too many requests / rate limit / throttle」。
+  识别信号：HTTP 429、`Retry-After` / `retry-after-ms`、JSON `code` 为 `RATE_LIMITED`/`RATE_LIMIT_*`（RPM/TPM/CONCURRENCY/DAILY）/`ACCOUNT_RATE_LIMITED`/`REQUEST_BUDGET`/`TOO_MANY_REQUESTS`/`THROTTLED`、文案含「频繁 / 限流 / too many requests / rate limit / throttle / 每分钟请求或 token 上限 / 并发请求数上限 / 当日用量上限」；HTTP 200/401/403 信封同样识别（识别顺序先于认证失效）。
 - 单请求请求体约 3 MiB 上限：超过 `3 MiB - 4 KiB` 主动 413；上游 400「请求有误，请重试；若多次出现请更新应用版本」在接近上限时改写 413。
 - 超预算的最终 429 响应带 `Retry-After` 与 `error.code: loomy_rate_limited`；`error.code: loomy_body_too_large` 表示请求体超限（413）。
 

@@ -11,7 +11,7 @@ export const WEBSITE = 'https://loomy.xunfei.cn'
 export const CLIENT_VERSION = '2.0.2'
 // 真实桌面端抓包（Electron 主进程 fetch 拦截）：实际发送带标记的 `loomy-desktop/2.0.2`
 // （原生 loomy-native.node 在 Electron 主进程里 hasMark('2.0.2') === true）。
-// 独立 Node/Bun 下 hasMark() 为 false，因此插件无法生成 traceparent 的 native mark（不伪造）。
+// 独立 Node/Bun 下 native hasMark() 为 false；0.3.0 已按 2.0.2 算法纯 JS 复刻 mark（src/client-mark.mjs），只对 2.0.2 启用。
 export const CLIENT_HEADER = 'loomy-desktop/2.0.2'
 export const KERNEL_VALUE = 'pi/1.4.0'
 // 真实桌面端 2.0.2（Electron 40.8.2 / Chrome 144.0.7559.236）在 Electron session.fetch 上发出的 UA：

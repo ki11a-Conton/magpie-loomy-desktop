@@ -18,6 +18,7 @@ import {
   LOOMY_SIZE_REFUSAL_TEXT,
   MODEL_BASE,
   MODEL_BODY_CAP,
+  MODEL_EVIDENCE_PATHS,
   UPSTREAM_FAULT_TEXT,
 } from './constants.mjs'
 import {
@@ -31,6 +32,7 @@ import {
 } from './errors.mjs'
 import { getAccountLimiter } from './limiter.mjs'
 import { chromiumHeaders, nodeFetchHeaders } from './desktop-headers.mjs'
+import { observeServerDate, signedTraceparent } from './client-mark.mjs'
 import { sanitizeChatBody } from './prompt-clean.mjs'
 import { resolveDeviceId } from './store.mjs'
 import {
@@ -82,6 +84,13 @@ export function traceparent() {
   return `00-${randomHex(16)}-${randomHex(8)}-01`
 }
 
+/**
+ * 按端点族组装模型请求头（对齐桌面端 2.0.2 各 service 的真实头集合）：
+ *   chat           : Node 默认 + Authorization + Client + Kernel + Request-Id + traceparent + TurnId/ChatId/MsgId + Device-ID + evidence（+ purpose，如有）
+ *   images         : Node 默认 + Authorization + Client + Request-Purpose(image_generate) + Device-ID + evidence；无 Kernel/Request-Id/traceparent
+ *   videos-create  : Node 默认 + Authorization + Client + Idempotency-Key + evidence；无 purpose/Kernel/Request-Id/traceparent/Device-ID
+ *   videos-get     : 仅 Node 默认 + Authorization + Client；无 body 头、证据、purpose、Device-ID
+ */
 export function modelHeaders({
   auth,
   token,
@@ -89,35 +98,47 @@ export function modelHeaders({
   evidenceHeaders = {},
   chatId = '',
   msgId = '',
-  turnId = randomUuid(),
+  turnId = '',
   requestId = randomUuid(),
   stream = false,
   accept = '*/*',
+  traceparentValue = '',
+  profile = 'chat',
   extra = {},
 }) {
   const device = resolveDeviceId(auth)
+  const mode = ['chat', 'images', 'videos-create', 'videos-get'].includes(profile) ? profile : 'chat'
+  const app = { Authorization: `Bearer ${token}`, 'X-Loomy-Client': CLIENT_HEADER }
+  if (mode !== 'videos-get') app['Content-Type'] = 'application/json'
+  if (mode === 'chat') {
+    app['X-Loomy-Kernel'] = KERNEL_VALUE
+    app['X-Loomy-Request-Id'] = requestId
+    if (device) app['X-Loomy-Device-ID'] = device
+    if (purpose) app['X-Loomy-Request-Purpose'] = purpose
+    // 真实桌面端 2.0.2：traceparent parent-id = random8 + native mark8（纯 JS 复刻，见 client-mark.mjs）。
+    app.traceparent = traceparentValue || traceparent()
+    app.TurnId = turnId || randomUuid()
+    if (chatId) app.ChatId = chatId
+    if (msgId) app.MsgId = msgId
+    Object.assign(app, evidenceHeaders)
+  } else if (mode === 'images') {
+    if (purpose) app['X-Loomy-Request-Purpose'] = purpose
+    if (device) app['X-Loomy-Device-ID'] = device
+    if (chatId) app.ChatId = chatId
+    if (turnId) app.TurnId = turnId
+    if (msgId) app.MsgId = msgId
+    Object.assign(app, evidenceHeaders)
+  } else if (mode === 'videos-create') {
+    if (chatId) app.ChatId = chatId
+    if (turnId) app.TurnId = turnId
+    if (msgId) app.MsgId = msgId
+    Object.assign(app, evidenceHeaders)
+  }
+  // extra（例如 Idempotency-Key）最后合并，可覆盖/补充。
+  Object.assign(app, extra)
   // 线上头对齐：模型请求走 Electron 主进程 Node fetch(undici)，wire 头为显式头 + Node 默认头：
   //   accept: */*  accept-language: *  sec-fetch-mode: cors  user-agent: node  accept-encoding: gzip, deflate
-  // 插件在 Bun 里默认会发 User-Agent: Bun/1.5.0 与不同的 Accept-Encoding，这里显式覆盖。
-  const headers = {
-    ...nodeFetchHeaders({
-      'Content-Type': 'application/json',
-      // 真实桌面端抓包：只有 Authorization: Bearer <model-session>，没有额外的 token 头。
-      Authorization: `Bearer ${token}`,
-      'X-Loomy-Client': CLIENT_HEADER,
-      // 真实桌面端抓包：loomy-desktop/2.0.2 + X-Loomy-Kernel: pi/1.4.0 + X-Loomy-Request-Id: <uuid>。
-      'X-Loomy-Kernel': KERNEL_VALUE,
-      'X-Loomy-Request-Id': requestId,
-      ...(device ? { 'X-Loomy-Device-ID': device } : {}),
-      ...(purpose ? { 'X-Loomy-Request-Purpose': purpose } : {}),
-      traceparent: traceparent(),
-      TurnId: turnId,
-      ...(chatId ? { ChatId: chatId } : {}),
-      ...(msgId ? { MsgId: msgId } : {}),
-      ...evidenceHeaders,
-      ...extra,
-    }),
-  }
+  const headers = { ...nodeFetchHeaders(app) }
   if (accept && accept !== '*/*') headers.Accept = accept
   return headers
 }
@@ -151,8 +172,9 @@ export function retryAfterMsOf(response) {
   return parseRetryAfterMs(header)
 }
 
-const RATE_LIMIT_CODE_RE = /^(?:429|RATE_LIMITED|RATE_LIMIT|RATE_LIMIT_EXCEEDED|TOO_MANY_REQUESTS|THROTTLED)$/i
-const RATE_LIMIT_TEXT_RE = /(?:请求|操作|调用|访问)?(?:过于)?频繁|限流|too many requests|rate[\s_-]?limit|throttl/i
+const RATE_LIMIT_CODE_RE = /^(?:429|RATE_LIMITED|RATE_LIMIT(?:_[A-Z0-9]+)?|ACCOUNT_RATE_LIMITED|REQUEST_BUDGET|TOO_MANY_REQUESTS|THROTTLED)$/i
+// 官方错误文案示例：「每分钟请求次数达到上限，请降低请求频率后重试」「每分钟 token 用量达到上限…」「并发请求数达到上限…」「当日请求用量达到上限…」
+const RATE_LIMIT_TEXT_RE = /(?:请求|操作|调用|访问)?(?:过于)?频繁|限流|too many requests|rate[\s_-]?limit|throttl|每分钟[^。；;]{0,24}(?:请求|token|用量|次数)|并发(?:请求)?(?:数)?[^。；;]{0,20}(?:上限|超限)|(?:请求|调用|访问)(?:次数|用量)?[^。；;]{0,20}(?:达到|超过)上限|请求频率|当日[^。；;]{0,20}(?:上限|用尽)/i
 
 /** 从 JSON 正文识别限流信封（有些网关用 HTTP 200 + 业务码/文案表示限流）。 */
 export function rateLimitSignalFromText(text) {
@@ -432,12 +454,16 @@ export function createModelFetch({
   sessions,
   evidence = null,
   fetchImpl = fetch,
+  // 模型网关请求可用独立 transport（例如 Node sidecar：TLS 指纹/头序更像桌面端 Node fetch）；
+  // 目录、视频重定向下载等仍用 fetchImpl（Bun），不误送到 Node 栈。
+  gatewayFetch = fetchImpl,
   log = () => {},
   env = process.env,
   limiterOptions = {},
 } = {}) {
   const loneChats = new Map()
   const promptClean = String(env.LOOMY_DESKTOP_PROMPT_CLEAN ?? '1') !== '0'
+  const clientMark = String(env.LOOMY_DESKTOP_CLIENT_MARK ?? '1') !== '0'
   const envInt = (name, fallback) => {
     const n = Number(env?.[name])
     return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback
@@ -462,8 +488,12 @@ export function createModelFetch({
   }
 
   /** 发送前组装：限流自适应排队 + 认证 + 证据头 + 429/5xx/网络重试 + 401/100002 续期重放一次。 */
-  async function sendAuthorized({ authRef, url, method, body, purpose, chat = false, headersExtra = {}, accept, signal, label }) {
+  async function sendAuthorized({ authRef, url, method, body, purpose, chat = false, profile = 'chat', headersExtra = {}, accept, signal, label }) {
     const limiter = getAccountLimiter(limiterKeyOf(authRef), limiterSettings)
+    // 桌面端 createCoreFetch 只对 **POST + gU 白名单路径** 附设备证据（缓存、不等待）并 noteExecution；
+    // 视频任务查询/内容 GET、models、cancel 等不带证据、也不触发采集。
+    const relativeModelPath = modelPathOf(pathNameOf(url))
+    const evidenceEligible = String(method || '').toUpperCase() === 'POST' && MODEL_EVIDENCE_PATHS.some((pattern) => pattern.test(relativeModelPath))
     let auth = authRef
     let authRetried = 0
     let rateRetries = 0
@@ -472,16 +502,21 @@ export function createModelFetch({
     let waitedMs = 0
     const chatId = chat ? chatIdOf(authRef, headersExtra.inboundHeaders, loneChats) : ''
     const msgId = chat ? randomUuid() : ''
-    const turnId = randomUuid()
+    const turnId = chat ? randomUuid() : ''
     const requestId = randomUuid()
 
     for (;;) {
       if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError')
       let evidenceHeaders = {}
-      if (evidence) {
-        evidenceHeaders = evidence.headersFor(auth)
-        if (!evidenceHeaders['X-Loomy-Device-Token'] && evidence.kick) evidence.kick(auth)
+      if (evidence && evidenceEligible) {
+        evidenceHeaders = evidence.headersFor ? evidence.headersFor(auth) : {}
+        // 触发 silent 预热/续期（受 LOOMY_DESKTOP_AUTO_EVIDENCE 控制；不会弹可见浏览器）。
+        try { if (evidence.kick) evidence.kick(auth) } catch { /* 证据采集不影响请求 */ }
       }
+      // 仅 chat 走 model proxy / coreFetch 的 traceparent+mark；images/videos 桌面端不带 Kernel/Request-Id/traceparent。
+      const signedTrace = clientMark && profile === 'chat'
+        ? signedTraceparent({ method, url, body, session: auth.access, contentType: 'application/json' })
+        : null
       const headers = modelHeaders({
         auth,
         token: auth.access,
@@ -492,6 +527,8 @@ export function createModelFetch({
         turnId,
         requestId,
         accept,
+        traceparentValue: signedTrace || '',
+        profile,
         extra: headersExtra.extra,
       })
 
@@ -504,7 +541,7 @@ export function createModelFetch({
       }
       let response
       try {
-        response = await fetchImpl(url, {
+        response = await gatewayFetch(url, {
           method,
           headers,
           ...(body !== undefined ? { body } : {}),
@@ -525,6 +562,8 @@ export function createModelFetch({
         continue
       }
       release()
+      // 桌面端用响应 Date 头维护时钟偏移（+500ms），供后续 mark 的分钟数使用。
+      try { observeServerDate(response.headers.get('date')) } catch { /* ignore */ }
 
       // 分类：429 / 限流信封 / 过载 5xx / 登录失效 / 正常
       let peek
@@ -536,7 +575,9 @@ export function createModelFetch({
           rateLimit: rateLimitSignalFromText(text) ?? { code: '429', message: clipText(text, 200), retryAfterMs: null },
         }
       } else if (response.status === 401) {
-        peek = { authDead: true, rateLimit: null }
+        // 401 也可能是限流信封（ACCOUNT_RATE_LIMITED 等）；先窥探 JSON，再决定限流 vs 认证失效。
+        peek = await peekJsonSignals(response)
+        if (!peek.rateLimit) peek.authDead = true
       } else if (isOverloadStatus(response.status)) {
         peek = { authDead: false, rateLimit: null }
       } else {
@@ -665,7 +706,22 @@ export function createModelFetch({
 
   async function handleImages({ authRef, bodyText, signal }) {
     const base = String(authRef.modelBaseUrl || MODEL_BASE).replace(/\/+$/, '')
-    const payloadBody = bodyText && bodyText.trim() !== '' ? bodyText : '{}'
+    let req
+    try {
+      req = JSON.parse(bodyText && bodyText.trim() !== '' ? bodyText : '{}')
+    } catch {
+      return providerErrorResponse(400, '图片请求体不是 JSON')
+    }
+    if (!isPlainObject(req)) return providerErrorResponse(400, '图片请求体不是 JSON 对象')
+    // 与桌面端官方图片生成同形：{model, prompt, n:1, image?}；不转发 size/quality/response_format/style 等字段。
+    const out = { model: req.model, prompt: req.prompt, n: 1 }
+    if (typeof req.image === 'string' && req.image.trim() !== '') out.image = req.image
+    else if (Array.isArray(req.image)) {
+      const refs = req.image.filter((x) => typeof x === 'string' && x.trim() !== '')
+      if (refs.length > 0) out.image = refs
+    }
+    for (const k of Object.keys(out)) if (out[k] === undefined) delete out[k]
+    const payloadBody = JSON.stringify(out)
     const requestBytes = Buffer.byteLength(payloadBody)
     if (requestBytes > MODEL_BODY_CAP) return bodyTooLargeResponse(requestBytes)
     const { response } = await sendAuthorized({
@@ -675,7 +731,7 @@ export function createModelFetch({
       body: payloadBody,
       purpose: 'image_generate',
       chat: false,
-      headersExtra: { extra: { 'Content-Type': 'application/json;charset=utf-8' } },
+      profile: 'images',
       signal,
       label: 'images',
     })
@@ -716,8 +772,10 @@ export function createModelFetch({
         url: `${base}/videos`,
         method: 'POST',
         body: made.json,
-        purpose: 'video_generate',
-        headersExtra: { extra: { 'Content-Type': 'application/json;charset=utf-8', 'Idempotency-Key': randomUuid() } },
+        // 2.0.2 视频请求不带 X-Loomy-Request-Purpose（源码中不存在 video_generate）、Kernel、Request-Id、traceparent、Device-ID。
+        chat: false,
+        profile: 'videos-create',
+        headersExtra: { extra: { 'Idempotency-Key': randomUuid() } },
         label: 'video.create',
       })
       const local = takeLocal(response)
@@ -733,6 +791,7 @@ export function createModelFetch({
           url: `${base}/videos/${encodeURIComponent(id)}/content`,
           method: 'GET',
           accept: '*/*',
+          profile: 'videos-get',
           label: 'video.content',
         })
         const local = takeLocal(response)
@@ -743,6 +802,7 @@ export function createModelFetch({
         ...common,
         url: `${base}/videos/${encodeURIComponent(id)}`,
         method: 'GET',
+        profile: 'videos-get',
         label: 'video.get',
       })
       const localGet = takeLocal(response)

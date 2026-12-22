@@ -2,7 +2,7 @@
 import { MODEL_BASE, PROVIDER_ID, WORKSPACE_BASE } from './constants.mjs'
 import { LoomyApiError } from './errors.mjs'
 import { clipText } from './util.mjs'
-import { WorkspaceClient, normalizeCookie } from './workspace.mjs'
+import { WorkspaceClient, normalizeCookie, pickDeviceId } from './workspace.mjs'
 
 export function signedOutError(message = 'Loomy 登录态已失效，请重新登录') {
   return Object.assign(new Error(message), { signIn: 'expired', code: 'loomy_signin_expired' })
@@ -66,6 +66,7 @@ export class SessionManager {
       }
       const now = Date.now()
       const expires = Number(data?.expiresAt)
+      const deviceId = pickDeviceId(data)
       return {
         ...auth,
         access: session,
@@ -73,7 +74,7 @@ export class SessionManager {
         cookie,
         expires: Number.isFinite(expires) && expires > now ? expires : now + 6 * 3600_000,
         modelBaseUrl: typeof data?.baseUrl === 'string' && data.baseUrl ? data.baseUrl.replace(/\/+$/, '') : (auth?.modelBaseUrl || MODEL_BASE),
-        ...(typeof data?.deviceId === 'string' && data.deviceId ? { deviceId: data.deviceId } : {}),
+        ...(deviceId ? { deviceId } : {}),
         sessionRenewedAt: now,
       }
     })().finally(() => {

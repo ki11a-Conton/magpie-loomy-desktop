@@ -8,6 +8,7 @@ import { pageShell, sendHtml, sendJson, startLocalServer } from './local-server.
 import { clipText, sleep } from './util.mjs'
 import {
   buildAuthFromCookie,
+  completeDesktopLogin,
   exchangeDesktopLogin,
   normalizeCookie,
   parseDesktopCallback,
@@ -199,7 +200,7 @@ export async function startPasteLogin({ workspaceBase = WORKSPACE_BASE, fetchImp
         expectedState: login.state,
         expectedRequestId: login.requestId,
       })
-      const { data, cookie } = await exchangeDesktopLogin({
+      const { data, cookie, completionToken } = await exchangeDesktopLogin({
         workspaceBase,
         requestId: login.requestId,
         code: parsed.code,
@@ -207,6 +208,20 @@ export async function startPasteLogin({ workspaceBase = WORKSPACE_BASE, fetchImp
         fetchImpl,
         signal,
       })
+      // 桌面端登录握手最后一步：token 响应带 43 位 completionToken 时调用 /auth/desktop/complete（失败忽略）。
+      if (completionToken) {
+        try {
+          const confirmed = await completeDesktopLogin({
+            workspaceBase,
+            requestId: login.requestId,
+            codeVerifier: login.verifier,
+            completionToken,
+            fetchImpl,
+            signal,
+          })
+          log(`[loomy-desktop] 登录完成确认：${confirmed?.ok ? 'ok' : `skipped/failed (${confirmed?.error || confirmed?.reason || 'unknown'})`}`)
+        } catch { /* 桌面端同样忽略 */ }
+      }
       const cookieHeader = cookie || ''
       if (!cookieHeader) {
         throw new Error('Loomy 登录换取成功但没有拿到 loomy_web_session Cookie（可能仍被客户端占用），请改用自动捕捉登录')

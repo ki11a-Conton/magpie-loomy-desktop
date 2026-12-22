@@ -22,6 +22,7 @@ import { startAutoLogin, startPasteLogin, toAuthSuccess } from './src/login.mjs'
 import { fallbackModels, fetchModelCatalog } from './src/models.mjs'
 import { createPointsService, CHECKIN_ACTION, _internal as pointsInternal } from './src/points.mjs'
 import { createModelFetch } from './src/proxy.mjs'
+import { createNodeSidecarFetch, findNodeRuntime } from './src/sidecar-client.mjs'
 import { SessionManager, authCookie } from './src/session.mjs'
 import { WorkspaceClient, buildAuthFromCookie, normalizeCookie } from './src/workspace.mjs'
 
@@ -49,6 +50,28 @@ export function LoomyDesktopAuthPlugin(input = {}) {
     baseUrl: auth?.workspaceBase || WORKSPACE_BASE,
     cookie: authCookie(auth),
   })
+  // 模型网关传输：可选 Node sidecar（让模型请求的 TLS/JA3 与头序对齐桌面端 Node fetch）。
+  // 默认 auto：仅当检测到 Node 24 + undici 7.21（桌面端同档）才启用；否则/失败自动回退 Bun fetch。
+  // LOOMY_DESKTOP_MODEL_TRANSPORT=bun 关闭；=node 强制（Node>=18 即可）；LOOMY_DESKTOP_NODE 可指定/禁用 Node。
+  let modelSidecar = null
+  let modelSidecarChecked = false
+  const ensureModelTransport = () => {
+    if (modelSidecarChecked) return modelSidecar
+    modelSidecarChecked = true
+    try {
+      const policy = String(process.env.LOOMY_DESKTOP_MODEL_TRANSPORT ?? 'auto').trim().toLowerCase()
+      if (['bun', 'off', 'none', 'false', '0'].includes(policy)) return null
+      const nodeInfo = findNodeRuntime({ env: process.env })
+      const useSidecar = policy === 'auto' ? nodeInfo?.exactDesktopRange === true : Boolean(nodeInfo?.path)
+      if (!useSidecar) return null
+      modelSidecar = createNodeSidecarFetch({ env: process.env, log, nodeInfo })
+      log(`[loomy-desktop] 模型请求优先走 Node sidecar（${nodeInfo.node} / OpenSSL ${nodeInfo.openssl} / undici ${nodeInfo.undici}）`)
+      try { process.once('exit', () => { try { modelSidecar?.close() } catch { /* ignore */ } }) } catch { /* ignore */ }
+    } catch {
+      modelSidecar = null
+    }
+    return modelSidecar
+  }
   const actionsSupported = Boolean(magpie?.cardActions)
   const points = createPointsService({
     clientFor,
@@ -102,11 +125,13 @@ export function LoomyDesktopAuthPlugin(input = {}) {
 
     async loader(getAuth) {
       const cached = await Promise.resolve().then(() => getAuth()).catch(() => null)
+      const sidecar = ensureModelTransport()
       const proxyFetch = createModelFetch({
         getAuth,
         sessions,
         evidence,
         log,
+        ...(sidecar ? { gatewayFetch: sidecar.fetch } : {}),
       })
       return {
         baseURL: String(cached?.modelBaseUrl || MODEL_BASE).replace(/\/+$/, ''),

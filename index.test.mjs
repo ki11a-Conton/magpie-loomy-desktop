@@ -11,7 +11,7 @@ import {
   WORKSPACE_BASE,
 } from './src/constants.mjs'
 import { LoomyApiError } from './src/errors.mjs'
-import { EvidenceManager } from './src/evidence.mjs'
+import { EvidenceManager, validateEvidenceUrl } from './src/evidence.mjs'
 import { startAutoLogin, startPasteLogin } from './src/login.mjs'
 import { fetchModelCatalog, normalizeDesktopModels, normalizeGatewayModels } from './src/models.mjs'
 import { buildUsageWindows, classifyCheckinError, createPointsService, normalizeSummary } from './src/points.mjs'
@@ -379,7 +379,7 @@ describe('points display', () => {
       status: 409, code: REWARD_VERIFICATION_REQUIRED, payload: { verificationId: 'v', captchaId: 'c', expiresAt: Date.now() + 1000 },
     })).kind).toBe('needs-verification')
     expect(classifyCheckinError(new LoomyApiError('登录已失效', { status: 401, code: 'UNAUTHENTICATED' })).kind).toBe('auth-expired')
-    expect(classifyCheckinError(new LoomyApiError('请完成设备证据', { status: 403, code: 'DEVICE_EVIDENCE_CONSENT_REQUIRED' })).kind).toBe('evidence-required')
+    expect(classifyCheckinError(new LoomyApiError('请完成设备证据', { status: 403, code: 'DEVICE_EVIDENCE_CONSENT_REQUIRED' })).kind).toBe('consent-required')
     expect(classifyCheckinError(new LoomyApiError('slow down', { status: 429, code: 'RATE_LIMITED' })).kind).toBe('rate-limited')
   })
 })
@@ -556,64 +556,141 @@ describe('check-in flows', () => {
 // ── evidence ───────────────────────────────────────────────────────────────
 
 describe('device evidence manager', () => {
-  test('rejects non-official evidence urls', async () => {
-    const manager = new EvidenceManager({ fetchImpl: async () => workspaceOk({ requestId: 'r', openUrl: 'https://evil.example/auth/desktop/device-evidence?request_id=r#launch_ticket=t' }) })
-    const headers = await manager.ensure(baseAuth())
-    expect(headers).toEqual({})
-  })
-
-  test('acquires device token, completes flow, caches headers and expires them', async () => {
-    let resultCalls = 0
+  const ID = 'A'.repeat(43)
+  const TICKET = 'B'.repeat(43)
+  const OPEN_URL = `https://loomy.xunfei.cn/auth/desktop/device-evidence?request_id=${ID}#launch_ticket=${TICKET}`
+  const TOKEN = `v2:${'x'.repeat(285)}`
+  const COMPLETION = 'C'.repeat(43)
+  const DELIVERED = {
+    state: 'delivered', expiresIn: 119, deviceToken: TOKEN, completionToken: COMPLETION,
+    consentVersion: 'tencent-h5-20261125-v2',
+    sdkVersion: '2.10.0-201000-700609B5173DE3D4-20261125143138',
+    remainingMs: 1_676_000,
+  }
+  function evidenceFetch({ failFirst = null } = {}) {
     const seen = []
+    let resultCalls = 0
+    let failOnce = failFirst
     const fetchImpl = async (url, init = {}) => {
       const path = new URL(url).pathname
-      seen.push({ path, method: init.method ?? 'GET', body: init.body ? JSON.parse(init.body) : undefined, headers: new Headers(init.headers) })
-      if (path === '/api/workspace/device-evidence/requests') {
-        return workspaceOk({ requestId: 'ev-1', openUrl: 'https://loomy.xunfei.cn/auth/desktop/device-evidence?request_id=ev-1#launch_ticket=ticket-1' })
+      const body = init.body ? JSON.parse(init.body) : undefined
+      seen.push({ path, body, headers: new Headers(init.headers) })
+      if (path.endsWith('/requests')) {
+        if (failOnce) { const r = failOnce; failOnce = null; return workspaceErr(r.code, r.error, r.status) }
+        return workspaceOk({ requestId: ID, openUrl: OPEN_URL, expiresIn: 299 })
       }
-      if (path === '/api/workspace/device-evidence/result') {
+      if (path.endsWith('/result')) {
         resultCalls += 1
-        if (resultCalls === 1) return workspaceOk({ state: 'waiting' })
-        return workspaceOk({
-          state: 'delivered',
-          deviceToken: 'dev-token-1',
-          completionToken: 'completion-1',
-          consentVersion: 'tencent-h5-20261125-v2',
-          sdkVersion: '2.10.0-201000-700609B5173DE3D4-20261125143138',
-          remainingMs: 600_000,
-        })
+        if (resultCalls === 1) return workspaceOk({ state: 'waiting', expiresIn: 299 })
+        return workspaceOk(DELIVERED)
       }
-      if (path === '/api/workspace/device-evidence/complete' || path === '/api/workspace/device-evidence/cancel') {
-        return workspaceOk({ ok: true })
-      }
+      if (path.endsWith('/complete') || path.endsWith('/cancel')) return workspaceOk({ ok: true })
       throw new Error(`unexpected ${path}`)
     }
-    let now = Date.now()
-    const opened = []
+    fetchImpl.seen = seen
+    return fetchImpl
+  }
+  async function drain(manager) {
+    for (let i = 0; i < 200 && manager.pending; i++) await new Promise((r) => setTimeout(r, 5))
+  }
+
+  test('validateEvidenceUrl strictly matches origin/path/requestId/launch_ticket', () => {
+    expect(validateEvidenceUrl(OPEN_URL, 'https://loomy.xunfei.cn', ID)).toBe(OPEN_URL)
+    expect(() => validateEvidenceUrl(OPEN_URL.replace(ID, 'D'.repeat(43)), 'https://loomy.xunfei.cn', ID)).toThrow()
+    expect(() => validateEvidenceUrl(OPEN_URL, 'https://loomy.xunfei.cn', 'Z'.repeat(43))).toThrow()
+    expect(validateEvidenceUrl(OPEN_URL.replace(ID, 'x'.repeat(43)), 'https://loomy.xunfei.cn', 'x'.repeat(43))).toContain('request_id=' + 'x'.repeat(43))
+    expect(() => validateEvidenceUrl(`https://evil.example/auth/desktop/device-evidence?request_id=${ID}#launch_ticket=${TICKET}`, 'https://loomy.xunfei.cn', ID)).toThrow()
+  })
+
+  test('silent first: requests {silent:true} → launchSilent (no cookie injection) → delivered → complete → cached headers', async () => {
+    const fetchImpl = evidenceFetch()
     let closed = 0
+    const launched = []
+    const interactive = []
     const manager = new EvidenceManager({
-      fetchImpl,
-      pollMs: 1,
-      now: () => now,
-      launch: async () => ({
-        setCookie: async (cookie) => { opened.push({ setCookie: cookie }) },
-        openTab: async (url) => { opened.push({ openTab: url }) },
-        close: async () => { closed += 1 },
-      }),
+      fetchImpl, pollMs: 1,
+      launchSilent: async (url, opts) => { launched.push({ url }); return { close: () => { closed += 1 } } },
+      openInteractive: async (url) => { interactive.push(url) },
+      env: { LOOMY_DESKTOP_EVIDENCE_SILENT: '1' },
     })
     const auth = baseAuth()
-    const headers = await manager.ensure(auth)
-    expect(headers).toEqual({ 'X-Loomy-Device-Token': 'dev-token-1', 'X-Loomy-Risk-Authorized': 'true' })
-    expect(resultCalls).toBe(2)
-    expect(opened.find((x) => x.openTab)?.openTab).toContain('/auth/desktop/device-evidence?request_id=ev-1')
-    expect(opened.find((x) => x.setCookie)?.setCookie.value).toBe('abc')
+    const headers = await manager.headersForGrant(auth, { timeoutMs: 1000 })
+    expect(headers).toEqual({ 'X-Loomy-Device-Token': TOKEN, 'X-Loomy-Risk-Authorized': 'true' })
+    await drain(manager)
+    expect(launched).toHaveLength(1)
+    expect(launched[0].url).toBe(OPEN_URL)
+    expect(interactive).toHaveLength(0)
+    const req = fetchImpl.seen.find((s) => s.path.endsWith('/requests'))
+    expect(req.body).toMatchObject({ clientId: 'loomy-desktop', version: 1, codeChallengeMethod: 'S256', silent: true })
+    expect(req.headers.get('cookie')).toBe('loomy_web_session=abc')
+    expect(req.headers.get('origin')).toBe('https://loomy.xunfei.cn')
+    expect(req.headers.get('x-loomy-client')).toBeNull()
+    expect(req.headers.get('user-agent')).toContain('Loomy/2.0.2')
+    const complete = fetchImpl.seen.find((s) => s.path.endsWith('/complete'))
+    expect(complete.body).toMatchObject({ requestId: ID, completionToken: COMPLETION })
     expect(closed).toBe(1)
-    const complete = seen.find((s) => s.path.endsWith('/complete'))
-    expect(complete.body).toMatchObject({ requestId: 'ev-1', completionToken: 'completion-1' })
-    expect(manager.headersFor(auth)['X-Loomy-Device-Token']).toBe('dev-token-1')
-    // 过期后 headersFor 返回空
-    now += 700_000
-    expect(manager.headersFor(auth)).toEqual({})
+    expect(manager.headersFor(auth)['X-Loomy-Device-Token']).toBe(TOKEN)
+    const cachedAgain = await manager.headersForGrant(auth, { timeoutMs: 50 })
+    expect(cachedAgain['X-Loomy-Device-Token']).toBe(TOKEN)
+    expect(fetchImpl.seen.filter((s) => s.path.endsWith('/requests'))).toHaveLength(1)
+  })
+
+  test('headersForGrant returns {} when silent unavailable and never opens interactive browser', async () => {
+    const fetchImpl = evidenceFetch()
+    let opened = 0
+    const manager = new EvidenceManager({ fetchImpl, launchSilent: null, openInteractive: async () => { opened += 1 }, pollMs: 1 })
+    const headers = await manager.headersForGrant(baseAuth(), { timeoutMs: 50 })
+    expect(headers).toEqual({})
+    expect(opened).toBe(0)
+    expect(fetchImpl.seen).toHaveLength(0)
+  })
+
+  test('foreground start opens interactive browser, sends non-silent request, caches token', async () => {
+    const fetchImpl = evidenceFetch()
+    const opened = []
+    const manager = new EvidenceManager({ fetchImpl, pollMs: 1, launchSilent: null, openInteractive: async (url) => { opened.push(url) } })
+    const auth = { ...baseAuth(), generation: 1 }
+    const status = await manager.start(auth)
+    expect(status.state).toBe('ready')
+    expect(opened).toEqual([OPEN_URL])
+    const req = fetchImpl.seen.find((s) => s.path.endsWith('/requests'))
+    expect(req.body.silent).toBeUndefined()
+    expect(manager.headersFor(auth)['X-Loomy-Device-Token']).toBe(TOKEN)
+  })
+
+  test('403 CONSENT_REQUIRED sets consent cooldown and stops automatic retries', async () => {
+    const fetchImpl = evidenceFetch({ failFirst: { status: 403, code: 'DEVICE_EVIDENCE_CONSENT_REQUIRED', error: 'need consent' } })
+    let launches = 0
+    const manager = new EvidenceManager({ fetchImpl, pollMs: 1, launchSilent: async () => { launches += 1; return { close() {} } }, openInteractive: async () => {}, env: { LOOMY_DESKTOP_AUTO_EVIDENCE: '1' } })
+    const auth = { ...baseAuth(), generation: 1 }
+    expect(await manager.headersForGrant(auth, { timeoutMs: 200 })).toEqual({})
+    await drain(manager)
+    expect(launches).toBe(0)
+    expect(fetchImpl.seen.filter((s) => s.path.endsWith('/requests'))).toHaveLength(1)
+    await manager.headersForGrant(auth, { timeoutMs: 100 })
+    expect(fetchImpl.seen.filter((s) => s.path.endsWith('/requests'))).toHaveLength(1)
+  })
+
+  test('kick is gated by AUTO_EVIDENCE; silent prewarm; TTL expires with monotonic clock', async () => {
+    const f1 = evidenceFetch()
+    let l1 = 0
+    const m1 = new EvidenceManager({ fetchImpl: f1, pollMs: 1, launchSilent: async () => { l1 += 1; return { close() {} } }, openInteractive: async () => {}, env: { LOOMY_DESKTOP_AUTO_EVIDENCE: '0' } })
+    m1.kick(baseAuth())
+    await new Promise((r) => setTimeout(r, 20))
+    expect(l1).toBe(0)
+    expect(f1.seen).toHaveLength(0)
+
+    let mono = 1000
+    let wall = 1_700_000_000_000
+    const f2 = evidenceFetch()
+    const m2 = new EvidenceManager({ fetchImpl: f2, pollMs: 1, now: () => wall, monotonic: () => mono, launchSilent: async () => ({ close() {} }), openInteractive: async () => {}, env: {} })
+    const auth = { ...baseAuth(), generation: 1 }
+    m2.kick(auth)
+    await drain(m2)
+    expect(m2.headersFor(auth)['X-Loomy-Device-Token']).toBe(TOKEN)
+    mono += 2_000_000
+    wall += 2_000_000
+    expect(m2.headersFor(auth)).toEqual({})
   })
 })
 

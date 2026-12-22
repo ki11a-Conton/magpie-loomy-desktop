@@ -187,14 +187,18 @@ function plainTextOf(content) {
   return parts.join('\n')
 }
 
-/** 真实桌面端 `model: auto` 会带 loomy_auto = {user_text, prev_user_text, attachments}；客户端没带时从消息里补。 */
+/** 真实桌面端 `model: auto` 会带 loomy_auto = {user_text, prev_user_text, attachments}；客户端没带时从消息里补。
+ * 形状上限与桌面端 mj() 对齐：user_text ≤4000；prev_user_text ≤500；attachments = ≤16 个字符串、每个 ≤128 字符。 */
 function sanitizeLoomyAuto(raw, messages) {
+  const attachmentList = (value) => (Array.isArray(value)
+    ? value.filter((item) => typeof item === 'string' && item.trim() !== '').map((item) => item.slice(0, 128)).slice(0, 16)
+    : [])
   let auto = null
   if (isPlainObject(raw)) {
     auto = {
       user_text: typeof raw.user_text === 'string' ? raw.user_text.slice(0, 4000) : '',
-      prev_user_text: typeof raw.prev_user_text === 'string' ? raw.prev_user_text.slice(0, 4000) : '',
-      attachments: Array.isArray(raw.attachments) ? raw.attachments.filter(isPlainObject).slice(0, 32) : [],
+      prev_user_text: typeof raw.prev_user_text === 'string' ? raw.prev_user_text.slice(0, 500) : '',
+      attachments: attachmentList(raw.attachments),
     }
   }
   if (!auto || (!auto.user_text && Array.isArray(messages))) {
@@ -206,7 +210,7 @@ function sanitizeLoomyAuto(raw, messages) {
     }
     auto = {
       user_text: (texts.at(-1) ?? '').slice(0, 4000),
-      prev_user_text: (texts.at(-2) ?? '').slice(0, 4000),
+      prev_user_text: (texts.at(-2) ?? '').slice(0, 500),
       attachments: auto?.attachments ?? [],
     }
   }

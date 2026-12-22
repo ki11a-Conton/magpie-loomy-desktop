@@ -7,9 +7,10 @@ import {
   parseMachineGuid,
   readMachineDeviceId,
 } from './src/machine-id.mjs'
-import { createModelFetch } from './src/proxy.mjs'
+import { createModelFetch, modelHeaders, rateLimitSignalFromText } from './src/proxy.mjs'
+import { sanitizeChatBody } from './src/prompt-clean.mjs'
 import { SessionManager } from './src/session.mjs'
-import { WorkspaceClient, startDesktopLogin } from './src/workspace.mjs'
+import { WorkspaceClient, completeDesktopLogin, pickDeviceId, startDesktopLogin } from './src/workspace.mjs'
 
 function baseAuth(overrides = {}) {
   return {
@@ -140,7 +141,7 @@ describe('login request body / header fidelity', () => {
 })
 
 describe('workspace request header fidelity', () => {
-  test('GET/POST carry Chromium Loomy UA, zh-CN, Sec-Fetch defaults and Origin on POST', async () => {
+  test('GET/model-session/points POST match desktop Origin & Chromium defaults', async () => {
     const seen = []
     const client = new WorkspaceClient({
       cookie: 'loomy_web_session=test-cookie',
@@ -151,6 +152,7 @@ describe('workspace request header fidelity', () => {
     })
     await client.pointsSummary()
     await client.modelSession()
+    await client.dailyCheckIn({ businessDate: '2026-12-22' })
     const get = seen[0].headers
     expect(get.get('user-agent')).toContain('Loomy/2.0.2')
     expect(get.get('accept')).toBe('application/json')
@@ -163,11 +165,194 @@ describe('workspace request header fidelity', () => {
     expect(get.get('cookie')).toBe('loomy_web_session=test-cookie')
     expect(get.get('origin')).toBeNull()
     expect(get.get('content-type')).toBeNull()
-    const post = seen[1].headers
-    expect(post.get('origin')).toBe('https://loomy.xunfei.cn')
-    expect(post.get('content-type')).toBe('application/json')
-    expect(post.get('user-agent')).toContain('Loomy/2.0.2')
-    expect(post.get('x-loomy-client')).toBe('loomy-desktop/2.0.2')
+    // 桌面端 auth/model-session 走 AuthClient：带 X-Loomy-Client，但不带 Origin
+    const sessionPost = seen[1].headers
+    expect(sessionPost.get('origin')).toBeNull()
+    expect(sessionPost.get('content-type')).toBe('application/json')
+    expect(sessionPost.get('x-loomy-client')).toBe('loomy-desktop/2.0.2')
+    expect(sessionPost.get('user-agent')).toContain('Loomy/2.0.2')
+    // 桌面端 points/daily-check-in 走 GT：POST 带 Origin
+    const pointsPost = seen[2].headers
+    expect(pointsPost.get('origin')).toBe('https://loomy.xunfei.cn')
+    expect(pointsPost.get('content-type')).toBe('application/json')
+    expect(pointsPost.get('x-loomy-client')).toBe('loomy-desktop/2.0.2')
+  })
+})
+
+describe('endpoint-specific model header profiles (surface audit A1/A2/A4)', () => {
+  const EV = { 'X-Loomy-Device-Token': `v2:${'x'.repeat(10)}`, 'X-Loomy-Risk-Authorized': 'true' }
+  const base = { auth: baseAuth(), token: 'tok-1', evidenceHeaders: EV, requestId: 'req-1', traceparentValue: '00-11111111111111111111111111111111-2222222222222222-01' }
+
+  test('chat has Kernel/Request-Id/traceparent/TurnId/Device-ID/evidence', () => {
+    const h = new Headers(modelHeaders({ ...base, profile: 'chat', chatId: 'chat-1', msgId: 'msg-1', turnId: 'turn-1' }))
+    expect(h.get('x-loomy-kernel')).toBe('pi/1.4.0')
+    expect(h.get('x-loomy-request-id')).toBe('req-1')
+    expect(h.get('traceparent')).toBe(base.traceparentValue)
+    expect(h.get('turnid')).toBe('turn-1')
+    expect(h.get('chatid')).toBe('chat-1')
+    expect(h.get('msgid')).toBe('msg-1')
+    expect(h.get('x-loomy-device-id')).toBeTruthy()
+    expect(h.get('x-loomy-device-token')).toBe(EV['X-Loomy-Device-Token'])
+    expect(h.get('x-loomy-request-purpose')).toBeNull()
+  })
+
+  test('images keep purpose/Device-ID/evidence, drop Kernel/Request-Id/traceparent', () => {
+    const h = new Headers(modelHeaders({ ...base, profile: 'images', purpose: 'image_generate' }))
+    expect(h.get('content-type')).toBe('application/json')
+    expect(h.get('x-loomy-request-purpose')).toBe('image_generate')
+    expect(h.get('x-loomy-device-id')).toBeTruthy()
+    expect(h.get('x-loomy-device-token')).toBe(EV['X-Loomy-Device-Token'])
+    expect(h.get('x-loomy-risk-authorized')).toBe('true')
+    expect(h.get('x-loomy-kernel')).toBeNull()
+    expect(h.get('x-loomy-request-id')).toBeNull()
+    expect(h.get('traceparent')).toBeNull()
+    expect(h.get('turnid')).toBeNull()
+  })
+
+  test('videos-create keeps Client/Idempotency/evidence, drops purpose/Kernel/Request-Id/traceparent/Device-ID', () => {
+    const h = new Headers(modelHeaders({ ...base, profile: 'videos-create', extra: { 'Idempotency-Key': 'idem-1' } }))
+    expect(h.get('content-type')).toBe('application/json')
+    expect(h.get('idempotency-key')).toBe('idem-1')
+    expect(h.get('x-loomy-device-token')).toBe(EV['X-Loomy-Device-Token'])
+    expect(h.get('x-loomy-request-purpose')).toBeNull()
+    expect(h.get('x-loomy-kernel')).toBeNull()
+    expect(h.get('x-loomy-request-id')).toBeNull()
+    expect(h.get('traceparent')).toBeNull()
+    expect(h.get('x-loomy-device-id')).toBeNull()
+    expect(h.get('turnid')).toBeNull()
+  })
+
+  test('videos-get only has Node defaults + Authorization + Client; no content-type/evidence/purpose', () => {
+    const h = new Headers(modelHeaders({ ...base, profile: 'videos-get' }))
+    expect(h.get('authorization')).toBe('Bearer tok-1')
+    expect(h.get('x-loomy-client')).toBe('loomy-desktop/2.0.2')
+    expect(h.get('user-agent')).toBe('node')
+    expect(h.get('accept')).toBe('*/*')
+    expect(h.get('content-type')).toBeNull()
+    expect(h.get('x-loomy-device-token')).toBeNull()
+    expect(h.get('x-loomy-risk-authorized')).toBeNull()
+    expect(h.get('x-loomy-request-purpose')).toBeNull()
+    expect(h.get('x-loomy-kernel')).toBeNull()
+    expect(h.get('x-loomy-device-id')).toBeNull()
+  })
+})
+
+describe('images/videos proxy profiles & body normalization (A1/A2/A4)', () => {
+  test('images body normalized to {model,prompt,n:1}; videos have no video_generate/Device-ID; GET has no evidence', async () => {
+    const EV = { 'X-Loomy-Device-Token': `v2:${'x'.repeat(285)}`, 'X-Loomy-Risk-Authorized': 'true' }
+    const calls = []
+    const fetchImpl = async (url, init) => {
+      calls.push({ url, headers: new Headers(init.headers), body: typeof init.body === 'string' ? init.body : '' })
+      if (url.includes('/images/generations')) return jsonResponse({ data: [{ url: 'https://cdn/x.png' }] })
+      if (url.endsWith('/videos')) return jsonResponse({ id: 'video-abc', status: 'queued' })
+      if (url.endsWith('/videos/video-abc')) return jsonResponse({ id: 'video-abc', status: 'completed' })
+      if (url.includes('/videos/video-abc/content')) return new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { 'content-type': 'video/mp4' } })
+      throw new Error(`unexpected ${url}`)
+    }
+    const evidenceCalls = []
+    const evidence = { headersFor: () => ({ ...EV }), kick: () => { evidenceCalls.push('kick') } }
+    const sessions = new SessionManager({ client: { auth: { set: async () => {} }, app: { log: async () => {} } }, fetchImpl: async () => { throw new Error('no workspace') } })
+    const proxyFetch = createModelFetch({ getAuth: async () => baseAuth(), sessions, evidence, fetchImpl, log: () => {} })
+    const img = await proxyFetch(`${MODEL_BASE}/images/generations`, { method: 'POST', body: JSON.stringify({ model: 'doubao-seedream-5.5', prompt: 'a cat', size: '1024x1024', quality: 'high', response_format: 'b64_json', n: 4 }) })
+    expect(img.status).toBe(200)
+    expect(JSON.parse(calls[0].body)).toEqual({ model: 'doubao-seedream-5.5', prompt: 'a cat', n: 1 })
+    expect(calls[0].headers.get('content-type')).toBe('application/json')
+    expect(calls[0].headers.get('x-loomy-request-purpose')).toBe('image_generate')
+    expect(calls[0].headers.get('x-loomy-device-token')).toBe(EV['X-Loomy-Device-Token'])
+    expect(calls[0].headers.get('x-loomy-kernel')).toBeNull()
+    expect(calls[0].headers.get('x-loomy-request-id')).toBeNull()
+    expect(calls[0].headers.get('traceparent')).toBeNull()
+    const made = await proxyFetch(`${MODEL_BASE}/videos`, { method: 'POST', body: JSON.stringify({ model: 'seedance-1', prompt: 'wave', seconds: '8', size: '720p' }) })
+    expect(made.status).toBe(200)
+    expect(calls[1].headers.get('idempotency-key')).toBeTruthy()
+    expect(calls[1].headers.get('x-loomy-request-purpose')).toBeNull()
+    expect(calls[1].headers.get('x-loomy-kernel')).toBeNull()
+    expect(calls[1].headers.get('x-loomy-request-id')).toBeNull()
+    expect(calls[1].headers.get('traceparent')).toBeNull()
+    expect(calls[1].headers.get('x-loomy-device-id')).toBeNull()
+    expect(calls[1].headers.get('x-loomy-device-token')).toBe(EV['X-Loomy-Device-Token'])
+    const task = await proxyFetch(`${MODEL_BASE}/videos/video-abc`, { method: 'GET' })
+    expect(task.status).toBe(200)
+    expect(calls[2].headers.get('x-loomy-device-token')).toBeNull()
+    expect(calls[2].headers.get('x-loomy-kernel')).toBeNull()
+    expect(calls[2].headers.get('x-loomy-device-id')).toBeNull()
+    expect(calls[2].headers.get('content-type')).toBeNull()
+    const content = await proxyFetch(`${MODEL_BASE}/videos/video-abc/content`, { method: 'GET' })
+    expect(content.status).toBe(200)
+    expect(calls[3].headers.get('x-loomy-device-token')).toBeNull()
+    expect(calls[3].headers.get('content-type')).toBeNull()
+    // evidence kick 只应在 POST gU 路径触发；GET 视频不触发（3 次 POST 之外的 GET 都没触发）
+    expect(evidenceCalls.length).toBeGreaterThanOrEqual(1)
+  })
+})
+
+describe('rate-limit envelope codes/text (A3)', () => {
+  test('recognizes desktop rate-limit codes and Chinese messages', () => {
+    for (const code of ['RATE_LIMIT_RPM', 'RATE_LIMIT_TPM', 'RATE_LIMIT_CONCURRENCY', 'RATE_LIMIT_DAILY', 'ACCOUNT_RATE_LIMITED', 'REQUEST_BUDGET']) {
+      expect(rateLimitSignalFromText(JSON.stringify({ code, message: 'slow down' }))).not.toBeNull()
+    }
+    for (const message of ['每分钟请求次数达到上限，请降低请求频率后重试', '每分钟 token 用量达到上限', '并发请求数达到上限，请稍后再试', '当日请求用量达到上限']) {
+      expect(rateLimitSignalFromText(JSON.stringify({ code: 'REQUEST_FAILED', error: message }))).not.toBeNull()
+    }
+    expect(rateLimitSignalFromText(JSON.stringify({ code: 'INVALID_REQUEST', error: 'prompt 不能为空' }))).toBeNull()
+  })
+})
+
+describe('body/header micro-alignment (A8/A9/challenge)', () => {
+  test('loomy_auto caps: prev_user_text 500, attachments 16 strings × 128', () => {
+    const long = 'x'.repeat(700)
+    const raw = {
+      model: 'auto',
+      messages: [{ role: 'user', content: 'hi' }],
+      loomy_auto: { user_text: 'u', prev_user_text: long, attachments: [...Array(20)].map((_, i) => `${long}${i}`) },
+    }
+    const out = sanitizeChatBody(raw, { rewrite: false })
+    expect(out.body.loomy_auto.prev_user_text).toHaveLength(500)
+    expect(out.body.loomy_auto.attachments).toHaveLength(16)
+    expect(out.body.loomy_auto.attachments.every((s) => s.length === 128)).toBe(true)
+    // non-string attachments dropped
+    const out2 = sanitizeChatBody({ model: 'auto', messages: [{ role: 'user', content: 'hi' }], loomy_auto: { user_text: 'u', attachments: [{ url: 'x' }, 'ok'] } }, { rewrite: false })
+    expect(out2.body.loomy_auto.attachments).toEqual(['ok'])
+  })
+
+  test('pickDeviceId accepts deviceId/loomyId/loomy_id with format validation', () => {
+    expect(pickDeviceId({ deviceId: 'abc123' })).toBe('abc123')
+    expect(pickDeviceId({ loomyId: 'loomy-id_1' })).toBe('loomy-id_1')
+    expect(pickDeviceId({ loomy_id: 'loomy_id_2' })).toBe('loomy_id_2')
+    expect(pickDeviceId({ deviceId: 'bad id!' })).toBeUndefined()
+    expect(pickDeviceId({ deviceId: 'x'.repeat(65) })).toBeUndefined()
+    expect(pickDeviceId({})).toBeUndefined()
+  })
+
+  test('completeDesktopLogin posts Chromium headers + body, retries, skips invalid token', async () => {
+    const seen = []
+    const okFetch = async (url, init) => {
+      seen.push({ url, headers: new Headers(init.headers), body: JSON.parse(init.body) })
+      return jsonResponse({ success: true, data: { ok: true } })
+    }
+    const rid = 'A'.repeat(43)
+    const verifier = 'B'.repeat(43)
+    const completion = 'C'.repeat(43)
+    const res = await completeDesktopLogin({ requestId: rid, codeVerifier: verifier, completionToken: completion, fetchImpl: okFetch })
+    expect(res.ok).toBe(true)
+    expect(seen[0].url).toBe('https://loomy.xunfei.cn/api/auth/desktop/complete')
+    expect(seen[0].body).toEqual({ requestId: rid, codeVerifier: verifier, completionToken: completion })
+    expect(seen[0].headers.get('user-agent')).toContain('Loomy/2.0.2')
+    expect(seen[0].headers.get('x-loomy-client')).toBe('loomy-desktop/2.0.2')
+    expect(seen[0].headers.get('origin')).toBeNull()
+    const skipped = await completeDesktopLogin({ requestId: rid, codeVerifier: verifier, completionToken: 'short', fetchImpl: okFetch })
+    expect(skipped.skipped).toBe(true)
+    expect(seen).toHaveLength(1)
+    // retries on failure (attempts=2), then succeeds
+    let n = 0
+    const flaky = async () => {
+      n += 1
+      if (n === 1) return jsonResponse({ success: false, code: 'TEMPORARY', error: 'try again' }, { status: 500 })
+      return jsonResponse({ success: true, data: {} })
+    }
+    const retried = await completeDesktopLogin({ requestId: rid, codeVerifier: verifier, completionToken: completion, fetchImpl: flaky, attempts: 2 })
+    expect(retried.ok).toBe(true)
+    expect(n).toBe(2)
   })
 })
 

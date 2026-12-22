@@ -2,6 +2,18 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/)。
 
+## 0.3.0 — 2026-12-22（深挖升级）
+
+四个并行子代理深挖后落地（报告在仓库外 `loomy-re/evidence/`）：
+
+- **traceparent native mark（纯 JS 复刻）**：还原 Loomy 2.0.2 `loomy-native.node` 的 mark 算法与 key（版本绑定 2.0.2）；与 native 43/43 对拍 + 真实抓包 `af54bce8` 一致。`src/client-mark.mjs` 仅对 chat 签名（body 前 64KiB 摘要、session 哈希、响应 Date 校正分钟），失败/版本不符回退普通 traceparent；`LOOMY_DESKTOP_CLIENT_MARK=0` 关闭。真实账号 chat 200，mark 与 JS 复算、native helper 三方一致。
+- **设备证据 silent 首试**：`src/evidence.mjs` 重写为桌面状态机——`requests {silent:true}` + 无头/隐藏 Chrome（`src/evidence-window.mjs`，独立临时 profile、不注入 Cookie、不点按钮、30s 窗口）→ delivered → complete；已同意账号真实 5.6–7.9s 拿到 token（287–311 字符）。`headersForGrant`（奖励路径，等 12s）、后台 `kick` 预热、403 同意冷却 30min、退避 15s..600s、4 次轮询失败、429 Retry-After、TTL≤1680s、`lead=min(3+rand·3min, 剩余/2)`、单调时钟/漂移/身份绑定、URL 严格校验；仅 POST+`MODEL_EVIDENCE_PATHS` 附证据；超时按桌面修正为 silent 60s / foreground 300s / login 120s。
+- **全客户端表面审计落地**：端点头 profile（chat/images/videos-create/videos-get）；移除图片/视频上的聊天专属 Kernel/Request-Id/traceparent/TurnId，移除不存在的 `video_generate` 与视频 Device-ID，视频 GET 仅 Authorization+Client；图片 body 归一 `{model,prompt,n:1,image?}` 且 Content-Type `application/json`；证据头仅 POST+gU；限流识别扩展 `RATE_LIMIT_RPM/TPM/CONCURRENCY/DAILY`、`ACCOUNT_RATE_LIMITED`、`REQUEST_BUDGET` 与中文文案（200/401/403 信封）；`loomy_auto` 上限对齐（prev 500、attachments 16×128 字符串）；`deviceId/loomyId/loomy_id` fallback；`model-session` 无 Origin；device-evidence 带 Origin、无 X-Loomy-Client；`authorizeUrl` 严格 query；`completionToken` → `/auth/desktop/complete`（3 次/500ms）。
+- **Node sidecar 模型传输（可选，默认 auto）**：`src/sidecar-client.mjs` + `src/sidecar-server.mjs`，仅模型网关请求经本机 Node（Node 24 + undici 7.21 时）发出，TLS/JA3/HTTP1.1/头顺序与桌面 Node fetch 一致；懒启动 ~80ms、空闲 5min、SSE/取消/429/代理/重启/回退 Bun；`LOOMY_DESKTOP_MODEL_TRANSPORT=auto|bun|node`、`LOOMY_DESKTOP_NODE` 控制。真实账号 chat 200（ready 79–83ms，fallbacks=0）。
+- **新增测试**：`mark.test.mjs`（4）、`sidecar.test.mjs`（2）、`headers.test.mjs` 扩到 16、以及证据状态机/签到/登录/限流/形状等；`bun test` **80 pass / 0 fail / 549 expect / 5 files**。
+- **真实账号复测（2026-12-22）**：auth/model-session（无 Origin）、login deviceId+authorizeUrl 严格校验、silent 证据 5.8–7.6s、带证据 token 的 sidecar chat 200、mark 三方一致、积分正常。
+- **仍未做到**：workspace 仍是 Bun BoringSSL+h1.1（桌面 Chromium 预期 h2）；`/images/edits`、`acceptLogin` 登录种子、安装归因、`<turn_context>` 未实现；真实图片/视频生成、真实 403 consent、真实 429/极验未触发。
+
 ## 0.2.0 — 2026-12-22
 
 反风控线上头 / 字段级对齐升级（基于真实桌面端网络栈实测 + 真实账号复测）：

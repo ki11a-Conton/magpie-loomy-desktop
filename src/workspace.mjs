@@ -64,14 +64,14 @@ export class WorkspaceClient {
     this.cookie = normalizeCookie(cookie)
   }
 
-  async request(path, { method = 'GET', body, headers = {}, signal, origin = true, timeoutMs = this.timeoutMs } = {}) {
+  async request(path, { method = 'GET', body, headers = {}, signal, origin = true, timeoutMs = this.timeoutMs, clientHeader = true } = {}) {
     const url = `${this.baseUrl}/api/workspace/${String(path).replace(/^\/+/, '')}`
     const verb = String(method).toUpperCase()
     // 桌面端工作区请求走 Electron session.fetch(Chromium)：wire 头带 Loomy 的 Chromium UA、zh-CN、
     // Sec-Fetch-Site: none / Sec-Fetch-Mode: no-cors / Sec-Fetch-Dest: empty 与 br,zstd 的 Accept-Encoding。
     const finalHeaders = chromiumHeaders({
       Accept: 'application/json',
-      ...(this.clientHeader ? { 'X-Loomy-Client': this.clientHeader } : {}),
+      ...(this.clientHeader && clientHeader ? { 'X-Loomy-Client': this.clientHeader } : {}),
       ...(this.cookie ? { Cookie: this.cookie } : {}),
       ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       ...(verb !== 'GET' && verb !== 'HEAD' && origin ? { Origin: new URL(this.baseUrl).origin } : {}),
@@ -147,7 +147,8 @@ export class WorkspaceClient {
   }
 
   async modelSession(options = {}) {
-    return this.request('auth/model-session', { method: 'POST', body: {}, ...options })
+    // 桌面端 AuthClient 的 POST 不带 Origin（与 GT/points 不同）；见 surface-audit。
+    return this.request('auth/model-session', { method: 'POST', body: {}, origin: false, ...options })
   }
 
   async pointsSummary(options = {}) {
@@ -198,6 +199,7 @@ export class WorkspaceClient {
         ...(silent ? { silent: true } : {}),
       },
       timeoutMs: 10_000,
+      clientHeader: false,
       ...options,
     })
   }
@@ -207,7 +209,7 @@ export class WorkspaceClient {
       method: 'POST',
       body: { requestId, codeVerifier },
       timeoutMs: 10_000,
-      origin: false,
+      clientHeader: false,
       ...options,
     })
   }
@@ -217,7 +219,7 @@ export class WorkspaceClient {
       method: 'POST',
       body: { requestId, codeVerifier, completionToken },
       timeoutMs: 10_000,
-      origin: false,
+      clientHeader: false,
       ...options,
     })
   }
@@ -227,6 +229,7 @@ export class WorkspaceClient {
       method: 'POST',
       body: { requestId, codeVerifier },
       timeoutMs: 10_000,
+      clientHeader: false,
       ...options,
     })
   }
@@ -325,6 +328,10 @@ export async function startDesktopLogin({
   if (parsedUrl.origin !== expected.origin || parsedUrl.pathname !== `${expected.pathname.replace(/\/+$/, '')}/auth/desktop/authorize`) {
     throw new LoomyApiError('Loomy 登录请求响应里的 authorizeUrl 域名/路径不符', { status: response.status, payload })
   }
+  // 桌面端 SD() 要求 authorizeUrl 无用户名/密码、query 只有 request_id 且等于本次请求。
+  if (parsedUrl.username || parsedUrl.password || parsedUrl.searchParams.size !== 1 || parsedUrl.searchParams.get('request_id') !== requestId) {
+    throw new LoomyApiError('Loomy 登录请求响应里的 authorizeUrl 参数不符', { status: response.status, payload })
+  }
   return { requestId, authorizeUrl: parsedUrl.href, expiresIn, ...pkce, deviceIdUsed: Boolean(machineId) }
 }
 
@@ -379,7 +386,71 @@ export async function exchangeDesktopLogin({ workspaceBase = WORKSPACE_BASE, req
   }
   const data = parseWorkspaceEnvelope(payload, response.status).data
   const cookie = sessionCookieFromHeaders(response.headers)
-  return { data, cookie }
+  const completionToken = typeof data?.completionToken === 'string' && CHALLENGE_RE.test(data.completionToken) ? data.completionToken : ''
+  return { data, cookie, completionToken }
+}
+
+/**
+ * POST /api/auth/desktop/complete（登录握手最后一步；桌面端 3 次 / 500ms / 5s 超时，失败忽略）。
+ * 仅当 token 响应带 43 位 completionToken 时调用。
+ */
+export async function completeDesktopLogin({
+  workspaceBase = WORKSPACE_BASE,
+  requestId,
+  codeVerifier,
+  completionToken,
+  fetchImpl = fetch,
+  clientHeader = CLIENT_HEADER,
+  signal,
+  attempts = 3,
+} = {}) {
+  if (!TOKEN_RE.test(String(requestId || '')) || !TOKEN_RE.test(String(codeVerifier || '')) || !CHALLENGE_RE.test(String(completionToken || ''))) {
+    return { ok: false, skipped: true, reason: 'invalid-params' }
+  }
+  const base = String(workspaceBase).replace(/\/+$/, '')
+  let lastError = ''
+  let lastStatus = 0
+  for (let attempt = 0; attempt < Math.max(1, attempts); attempt += 1) {
+    if (signal?.aborted) return { ok: false, skipped: true, reason: 'aborted' }
+    try {
+      const signals = [AbortSignal.timeout(5_000)]
+      if (signal) signals.push(signal)
+      const response = await fetchImpl(`${base}/api/auth/desktop/complete`, {
+        method: 'POST',
+        headers: chromiumHeaders({
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+          ...(clientHeader ? { 'X-Loomy-Client': clientHeader } : {}),
+        }),
+        body: JSON.stringify({ requestId, codeVerifier, completionToken }),
+        credentials: 'omit',
+        redirect: 'error',
+        signal: signals.length === 1 ? signals[0] : AbortSignal.any(signals),
+      })
+      lastStatus = response.status
+      const text = await response.text().catch(() => '')
+      let payload
+      try { payload = JSON.parse(text) } catch { payload = null }
+      if (response.ok) {
+        try { parseWorkspaceEnvelope(payload, response.status); return { ok: true, status: response.status } } catch (error) { lastError = error?.message || '信封无效' }
+      } else {
+        lastError = (isPlainObject(payload) && (payload.error || payload.message)) || `HTTP ${response.status}`
+      }
+    } catch (error) {
+      lastError = error?.message || String(error)
+    }
+    if (attempt < attempts - 1) await sleep(500)
+  }
+  return { ok: false, status: lastStatus, error: clipText(lastError, 200) }
+}
+
+/** 设备 ID：桌面端取 deviceId ?? loomyId ?? loomy_id 并校验格式。 */
+export function pickDeviceId(data) {
+  for (const key of ['deviceId', 'loomyId', 'loomy_id']) {
+    const value = data?.[key]
+    if (typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._~-]{0,63}$/.test(value)) return value
+  }
+  return undefined
 }
 
 /** 从 Cookie 建立完整账号态：/auth/me + /auth/model-session。 */
@@ -410,6 +481,7 @@ export async function buildAuthFromCookie({ cookie, workspaceBase = WORKSPACE_BA
     // Cookie 半有效但模型会话拿不到：仍然保存 Cookie，loader 时可重试
   }
   const now = Date.now()
+  const deviceId = pickDeviceId(session)
   return {
     cookie: normalized,
     userId,
@@ -420,8 +492,8 @@ export async function buildAuthFromCookie({ cookie, workspaceBase = WORKSPACE_BA
     refresh: normalized,
     expires: Number.isFinite(Number(session?.expiresAt)) ? Number(session.expiresAt) : (session ? now + 6 * 3600_000 : 0),
     modelBaseUrl: typeof session?.baseUrl === 'string' ? session.baseUrl.replace(/\/+$/, '') : undefined,
-    deviceId: typeof session?.deviceId === 'string' ? session.deviceId : undefined,
-    deviceIdFromServer: typeof session?.deviceId === 'string' && session.deviceId !== '',
+    deviceId,
+    deviceIdFromServer: Boolean(deviceId),
     workspaceBase,
     sessionError: sessionError ? String(sessionError.message || sessionError) : undefined,
     loggedInAt: now,

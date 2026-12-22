@@ -1,13 +1,13 @@
-# 验证记录（2026-12-21）
+# 验证记录（2026-12-21/22）
 
-> 验证环境：Windows、magpie 0.1.6652、Bun 1.5.0、Chrome 159；真实 Loomy 桌面端 2.0.2 账号（该账号已登录桌面端；手机号/ID 不在仓库中出现）。
-> 上游接口、模型与规则会变化；以下结果只代表 2026-12-21 的实测。
+> 验证环境：Windows、magpie 0.1.6652、Bun 1.5.0、Chrome 159、系统 Node 24.14.0/undici 7.21；真实 Loomy 桌面端 2.0.2 账号（该账号已登录桌面端；手机号/ID 不在仓库中出现）。
+> 上游接口、模型与规则会变化；以下结果只代表 2026-12-21/22 的实测。
 
 ## 1. 自动化测试
 
 ```powershell
 bun test
-# 61 pass / 0 fail / 384 expect() calls，3 个测试文件（index.test.mjs + limiter.test.mjs + headers.test.mjs）
+# 80 pass / 0 fail / 549 expect() calls，5 个测试文件（index / limiter / headers / mark / sidecar）
 ```
 
 覆盖：插件形状/`config`、提示词清洗（身份句/品牌名/零宽/白名单/tools/auto `loomy_auto`）、桌面登录协议（PKCE/回调/换 Cookie）、积分摘要与三个窗口、
@@ -26,7 +26,7 @@ capabilities 形态、video/image 分类）、反代（chat SSE + `points_consum
 - 真实 chat（沙箱 magpie 宿主）：`/v1/models` 列出 12 个 `loomy-desktop/*`；`/v1/magpie/quotas` 显示每日/永久/总积分与「立即签到」；`/v1/chat/completions` 返回 200。
 - 签到：验证当天已签；`autoCheckin`/`manualCheckin` 如实返回「今日已签到」；`POST points/daily-check-in` 幂等返回 `claimed/5000`（当天未触发极验）。
 - 设备证据 API：`requests` 成功返回 `requestId + openUrl`；`result` 初始 `waiting`；`cancel` 成功。打开证据页显示「更新设备安全资料 / 我的目标账号 / 我同意腾讯图灵盾 SDK…」，
-  需用户点一次同意；本次未代点并已取消（完整采集与静默续期尚未真机验证）。
+  需用户点一次同意；本次未代点并已取消（0.2.0 时状态；0.3.0 已改为 silent 首试 + 无头 Chrome，见 §8.2）。
 - 沙箱卸载/清理：测试用的真实账号与临时 Cookie 均已删除（不随仓库发布）。
 
 ## 3. 真实桌面端发消息抓包对齐
@@ -52,7 +52,7 @@ capabilities 形态、video/image 分类）、反代（chat SSE + `points_consum
 修正后真实复测：`spark-x2.6` 流式 200（回复「你好」）；`auto` 非流式 200（`loomy_auto` 生效，路由到 `spark-x2.6`）；各扣 1 积分。
 
 **traceparent 的 mark**：真实桌面端 `parent-id` 末 8 位为 native `mark(...)`；已用抓包参数在 Loomy 主进程复现一致（`af54bce8`），但独立 Node/Bun 下
-`hasMark=false`、`mark()` 返回空。插件不伪造 mark，只发普通 traceparent。设备 token 只存在 Loomy 进程内存，`~/.loomy` 里无可复用落盘缓存。
+`hasMark=false`、`mark()` 返回空（0.2.0 时状态；0.3.0 已还原算法并纯 JS 实现，见 §8.1）。设备 token 只存在 Loomy 进程内存，`~/.loomy` 里无可复用落盘缓存。
 
 ## 4. 自适应限流
 
@@ -103,12 +103,50 @@ capabilities 形态、video/image 分类）、反代（chat SSE + `points_consum
 **残余差异（无法在 Bun 插件内消除）**：TLS 指纹不同——实测 JA3：Node `d67b094811e5145139d7cea5f014309f`（JA4 `t13d5212h1_b262b3658495_8e6e362c5eac`）、Bun `1523504b38f0fae0d881d4b6554aac1b`（JA4 `t13d1713h1_5b57614c22b0_cede769a2fb3`），均 HTTP/1.1；Bun fetch 会按名称排序请求头。
 桌面端自身也同时用 Node 与 Chromium 两套 TLS 栈，所以服务器无法要求单一 JA3，但 Bun 的 TLS 指纹仍是可识别的差异。
 
-## 7. 未验证 / 已知限制
+## 7. 未验证 / 已知限制（持续更新）
 
-- 真实 429 的触发阈值与形态；真实图片/视频生成；未签到当天的真实签到与真实极验；设备证据同意后的完整采集/静默续期；
-- traceparent native mark；设备 token 复用；
-- TLS / HTTP2 指纹（Bun 与 Node/Chromium 不同，见 §6）；请求头顺序/大小写（Bun 排序）；
-- 登录安装归因字段 `installationAttribution.channel/visitedId` 未复刻（机器设备 ID 已对齐）；
-- 工作区/登录的完整真实桌面端请求头抓包（已抓到 unread-count 与本地 session.fetch 回显；`/desktop/models`、登录、chat 的真实请求体/头已通过真实账号验证）
-- chat body 未注入桌面端 harness 的 `<turn_context>` 用户消息（外部 agent 的提示词/工具集本来就与桌面端不同）；
-- 浏览器登录方式 A/B 的完整真实交互；Anthropic `/messages` 协议转译、`/images/edits`；极验/风控长期行为与封号风险。
+- 真实 429 的触发阈值与形态；真实图片/视频生成（0.3.0 的图片/视频头与 body profile 基于静态审计，未真实抓包）；未签到当天的真实签到与真实极验；
+- 设备证据：已同意账号的 silent 无头采集已真机跑通；**从未同意/已撤回账号的 403 响应体、交互式同意页未真实触发**；登录种子 `acceptLogin` 未实现/未验证；
+- 工作区/登录/目录/证据的 TLS/HTTP 版本（Bun BoringSSL + h1.1，桌面 Chromium 预期 h2）；模型侧 Node sidecar 仅在系统 Node 24 + undici 7.21 时自动启用；
+- 请求头顺序/大小写：模型经 sidecar 时与 Node 一致；workspace 仍 Bun 排序；安装归因 `channel/visitedId` 未复刻（本机普通安装无值）；
+- chat body 未注入桌面端 harness 的 `<turn_context>`；`/images/edits`、Anthropic `/messages` 未支持；
+- 浏览器登录方式 A/B 的真实交互；`completionToken` 真实响应与 `/auth/desktop/complete` 真机触发；`deviceEvidence` 登录种子；
+- 极验/风控长期行为与封号风险；`client-features`/analytics 不复刻（无风控消费方/未随包分发）。
+
+## 8. 深挖升级（0.3.0，2026-12-22，4 个子代理）
+
+四个并行子代理报告在仓库外 `loomy-re/evidence/`：`native-mark-deep-dive.md`、`device-evidence-deep-dive.md`、`client-surface-audit.md`、`transport-fidelity-audit.md`；汇总 `deep-dive-v0.3.0.md`。
+
+### 8.1 native mark 还原（已实现）
+
+- 算法：`K = 2aa2990d…`（2.0.2 内嵌，从 `.rdata` 表派生）；`H1 = HMAC-SHA256(K, ASCII(sessionHash64))`；
+  `M = "lm1\n"+minute+"\n"+METHOD+"\n"+PATH+"\n"+DIGEST+"\n"+RANDOM8`；`mark = hex(HMAC-SHA256(H1, M)[0:4])`。
+- 门控：`hasMark('2.0.2')` 要求进程镜像名 `Loomy.exe` + `.node` 位于 `<exe目录>\resources\native\win32-x64\loomy-native.node`；无签名/环境变量/runtime 文件条件。
+  因此 `ELECTRON_RUN_AS_NODE=1 E:\loomy\Loomy.exe helper` 可调真实 native。
+- 验证：与 native **43/43** 一致（3 固定 + 40 随机）；真实抓包 `af54bce8` 复现；纯 JS 在 Node/Bun 通过；`mark.test.mjs` 4 个测试。
+- 插件实现：`src/client-mark.mjs`；仅 chat 请求带 mark；用 body 前 64KiB 摘要、session 哈希、响应 Date 校正分钟；`LOOMY_DESKTOP_CLIENT_MARK=0` 可关。
+- 真实账号：chat 发出 `traceparent: 00-<traceId>-<random8><mark>`，mark 与 JS 复算、`Loomy.exe` Node 模式 native helper 三方一致（例如 `0a106797`、`1d48833c`、`42b9975a`），请求 200。服务端是否校验 mark 未知。
+
+### 8.2 设备证据 silent 首试（已实现）
+
+- 真实实验：`requests {silent:true}` 不开页面 → 12s 一直 `waiting`；**silent:true + 无头 Chrome（全新临时 profile、无 Cookie、不点按钮）加载 openUrl → 4.3–7.7s `waiting→collecting→delivered`**，token `v2:` 287/307/311 字符，`remainingMs≈1672–1676s`，`complete→completed`。
+- 页面文案「设备资料已提交」；silent 模式无同意按钮（已同意账号的后台更新通道）。普通（非 silent）页面才展示同意按钮。
+- 插件 `src/evidence.mjs` 重写为桌面状态机：silent 首试 + 无头 Chrome（`src/evidence-window.mjs`，独立 profile、30s 窗口/60s silent/300s foreground/120s login，已按 surface 复核修正超时）；TTL≤1680s、lead=min(3+rand·3min, 剩余/2)、单调时钟/墙钟漂移、consent 30min 冷却、退避 15s..600s、4 次轮询失败、429 Retry-After、URL/响应严格校验；`headersForGrant`（奖励路径等待 12s）、`kick` 后台预热、`ensureInteractive` 交互回退；模型请求仅 POST+gU 附证据。
+- 真实 v0.3.0 端到端：`headersForGrant` silent 5.8–7.6s 拿到 token（287/307 字符）并缓存（第二次 0ms）；带真实 token 的 chat 200；日志无同意页/无点击。
+
+### 8.3 全客户端表面审计（已按 P1/P3 落地）
+
+- 图片/视频头 profile：`modelHeaders()` 支持 chat/images/videos-create/videos-get；图片/视频不再发送聊天专属 Kernel/Request-Id/traceparent/TurnId；视频移除 `video_generate`（2.0.2 不存在）与 Device-ID；视频 GET 仅 Authorization+Client；证据头仅 POST+gU。
+- 图片 body 归一 `{model,prompt,n:1,image?}`、Content-Type `application/json`；`/images/edits` 仍未支持。
+- 限流识别扩展：`RATE_LIMIT_RPM/TPM/CONCURRENCY/DAILY`、`ACCOUNT_RATE_LIMITED`、`REQUEST_BUDGET` + 中文文案；HTTP 200/401/403 信封可入冷却。
+- 登录：`authorizeUrl` 严格 query；`completionToken` → `/auth/desktop/complete`（3 次/500ms，失败忽略）；`deviceId/loomyId/loomy_id` fallback + 校验；`model-session` 无 Origin；device-evidence 带 Origin、无 X-Loomy-Client；`loomy_auto` 形状上限（prev 500、attachments 16×128 字符串）。
+- 未改：`client-features`（无消费方/不涉风控）、login-banner/animation、desktop/release、analytics、`<turn_context>`、安装归因（本机为空）、`acceptLogin` 登录种子（未验证）。
+- 测试新增 headers 16 项等；总 **80 pass / 549 expect / 5 files**。
+
+### 8.4 Node sidecar 传输层（已实现，可选自动降级）
+
+- 纯 Bun 不可行：Bun TLS 调参后 JA3 仍 `4ba5be87…`（Node `d67b0948…`）；`node:https` 为 `5355e385…` 且不认 HTTPS_PROXY；Bun fetch 头按名称排序。Bun `protocol:'http2'` 可用但 TLS/h2 帧≠Chromium，且有 HTTPS_PROXY 时 `HTTP2Unsupported`。
+- `src/sidecar-client.mjs` + `sidecar-server.mjs`：仅模型网关请求；127.0.0.1 随机端口 + 192-bit token；懒启动；默认 `auto` 仅在 Node 24 + undici 7.21 时启用；Node 缺失/启动失败回退 Bun；SSE/流中取消/429/二进制/并发/重启/代理均验证；ready 79–88ms，稳态 +~2.2ms/请求，RSS ~47MB。
+- 真实 v0.3.0：sidecar ready 79–83ms，chat 200，stats `requests=1, fallbacks=0`；实际请求头发 `user-agent: node`、`accept: */*`、`accept-encoding: gzip, deflate`、`x-loomy-client: loomy-desktop/2.0.2`、`x-loomy-kernel: pi/1.4.0`、`x-loomy-device-token`、`x-loomy-risk-authorized: true`、带 mark 的 traceparent。
+- 旁证：`Loomy.exe` Node 模式回显确认 Node fetch 默认头顺序与 `accept-encoding: gzip, deflate`（与桌面端旧证据一致；transport 报告中 `br, gzip, deflate` 的差异按本实测修正）。
+- 端点协议实测：两个 Loomy 域名都支持 h2/h1.1；桌面模型=Node h1.1（sidecar 对齐），工作区=Chromium 预期 h2（插件仍 Bun h1.1，残余）。
