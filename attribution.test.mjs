@@ -41,6 +41,7 @@ describe('installation attribution (channel / visitedId)', () => {
   })
 
   test('readWindowsAttribution reads UTF-16LE marker and validates exe dir; ordinary installer → null', () => {
+    if (process.platform !== 'win32') return // Windows-only marker path/registry semantics; pure parser covered above on all platforms
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'loomy-attr-'))
     try {
       const installDir = path.join(root, 'LoomyInstall')
