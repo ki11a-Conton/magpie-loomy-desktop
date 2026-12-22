@@ -40,13 +40,15 @@ proxies Loomy's chat/image/video models, adds free full-chat virtual models `loo
 
 ## 安装
 
-### 方式 1：直接从 GitHub 安装（推荐）
+### 方式 1：通过 SSH 安装（private 仓库，推荐）
 
 ```powershell
-magpie plugin add github:providers-aaaa/magpie-loomy-desktop-free
+magpie plugin add git+ssh://git@github.com/providers-aaaa/magpie-loomy-desktop-free
 ```
 
-> 本仓库是 **private** 仓库，需要 `providers-aaaa` 组织成员身份；magpie 会从仓库当前代码加载插件（`package.json`、`index.mjs`、`src/` 都在仓库根目录，无需构建）。
+> 本仓库是 **private** 仓库，需要本机 SSH key 已加入 GitHub 且有 `providers-aaaa` 组织成员身份；magpie 会从仓库当前代码加载插件（`package.json`、`index.mjs`、`src/` 都在仓库根目录，无需构建）。
+> 本机没有 GitHub SSH key 时可临时用本地目录安装（开发/离线）：`magpie plugin add "D:\Download games\我爱搞科研\Loomy\magpie-loomy-desktop"`。
+> `git+ssh://git@github.com/providers-aaaa/magpie-loomy-desktop-free` 已用 `git ls-remote` 验证协议格式有效（本机未配 GitHub key 时报 `Permission denied (publickey)`）。
 
 ### 方式 2：下载 Release 压缩包
 

@@ -35,7 +35,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/providers-aaaa/magpie-loomy-desktop-free.git"
+    "url": "git+ssh://git@github.com/providers-aaaa/magpie-loomy-desktop-free.git"
   },
   "engines": {
     "node": ">=22.19.0"
