@@ -68,13 +68,38 @@ export const FALLBACK_CHAT_MODELS = {
 
 export const REASONING_EFFORTS = ['none', 'low', 'medium', 'high', 'xhigh']
 
-// 免费通道（配额绕过）：模型网关 /api/v1/free/assistant/completion（0 积分，实测 2026-12-22）。
-// 单次 completion_tokens 硬顶 15；插件把后续分段调用串起来拼答案。虚拟模型 id 在 /chat/completions 上被拦截。
+// 免费通道（配额绕过）：
+//  - purpose 路由 0 积分全量 chat（2026-12-22 实测）：assistant.completion/pet.comment → spark-x2.6；
+//    assistant.asr-correct → qwen3.8-flash。虚拟模型 id 在 /chat/completions 上被拦截后改写为对应 purpose。
+//  - legacy 免费补全 /api/v1/free/assistant/completion（0 积分、每次≤15 tokens、分段续写）保留为回退。
 export const FREE_MODEL_ID = 'loomy-free'
-export const FREE_MODEL_NAME = 'Loomy Free（免费补全通道 · 0 积分）'
+export const FREE_MODEL_NAME = 'Loomy Free Spark X2.6（0 积分全量 chat）'
+export const FREE_QWEN_MODEL_ID = 'loomy-free-qwen'
+export const FREE_QWEN_MODEL_NAME = 'Loomy Free Qwen 3.8 Flash（0 积分全量 chat）'
 export const FREE_COMPLETION_PATH = '/free/assistant/completion'
 export const FREE_DEFAULT_SEGMENTS = 8
 export const FREE_MAX_SEGMENTS = 256
+// 关闭思考字段（spark-x2.6 默认 reasoning 会吃光 max_tokens；关闭后正文正常输出、仍 0 积分）。
+export const FREE_NO_THINK_BODY = Object.freeze({
+  enable_thinking: false,
+  thinking: Object.freeze({ type: 'disabled' }),
+  chat_template_kwargs: Object.freeze({ enable_thinking: false }),
+  reasoning: Object.freeze({ effort: 'off' }),
+  reasoning_effort: 'none',
+})
+// 0 积分 purpose 路由：服务端按 X-Loomy-Request-Purpose 强制改写模型并按 purpose 规则计费。
+export const FREE_PURPOSE_ROUTES = Object.freeze({
+  [FREE_MODEL_ID]: Object.freeze({
+    purpose: 'assistant.completion',
+    model: 'spark-x2.6',
+    extra: FREE_NO_THINK_BODY,
+  }),
+  [FREE_QWEN_MODEL_ID]: Object.freeze({
+    purpose: 'assistant.asr-correct',
+    model: 'qwen3.8-flash',
+    extra: FREE_NO_THINK_BODY,
+  }),
+})
 
 // 桌面端会附带设备证据头（X-Loomy-Device-Token + X-Loomy-Risk-Authorized）的 POST 路径。
 export const EVIDENCE_POST_PATHS = [

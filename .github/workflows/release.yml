@@ -31,7 +31,7 @@ jobs:
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
-          name="magpie-loomy-desktop"
+          name="magpie-loomy-desktop-free"
           stage="dist/${name}"
           mkdir -p "$stage"
           cp -r index.mjs src scripts README.md LICENSE CHANGELOG.md SECURITY.md CONTRIBUTING.md docs "$stage/"

@@ -2,6 +2,18 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/)。
 
+## 0.6.0 — 2026-12-22（免费模型版：0 积分全量 chat + 0 积分 qwen）
+
+- **免费模型升级（真机 0 积分，长/短任务 + 21 分钟观测无延时扣分）**：
+  - `loomy-free` 改为走 0 积分 purpose 全量 chat：`X-Loomy-Request-Purpose: assistant.completion` → spark-x2.6，自动附加关闭思考字段（`enable_thinking:false`、`thinking:{type:"disabled"}`、`chat_template_kwargs:{enable_thinking:false}`、`reasoning:{effort:"off"}`、`reasoning_effort:"none"`），完整回答（实测 3505 字 / 2379 tokens、0 积分）；legacy `/free/assistant/completion` 分段续写保留为回退。
+  - 新增 `loomy-free-qwen`：`assistant.asr-correct` → qwen3.8-flash，0 积分（实测 2901 字正文 / 3365 tokens）。
+  - 响应头：`x-loomy-free-channel: 1`、`x-loomy-free-purpose: <purpose>`；配额回退时另带 `x-loomy-free-fallback: 1`。
+  - 402 / `POINTS_*` / 积分不足回退链：先免费 purpose 全量 chat（spark-x2.6），失败再 legacy 免费补全；`LOOMY_DESKTOP_FREE_ONLY=1` 时全部 chat 走免费 purpose（模型被服务端改写为 spark-x2.6）。
+  - 模型条目：`loomy-free` 上下文 1,048,576 / 输出 131,072、`loomy-free-qwen` 上下文 1,000,000 / 输出 131,072，`free: true`，不支持工具。
+- **未找到 deepseek 免费路径**：调查见 `docs/bypass-deepseek-free/README.md`（模型 id 伪装、purpose 保留 deepseek、幂等 key、流式中断、重放/并发、auto 路由、能力回退、跨协议均排除；deepseek 仍扣 1 分/次）。
+- **测试**：`free.test.mjs` 扩到 19；全量 **225 pass / 0 fail / 1815 expect / 9 files**；新增测试覆盖两个免费模型、402 purpose 回退、purpose 失败回退 legacy。
+- **发布**：免费模型版发布到 `providers-aaaa/magpie-loomy-desktop-free`（private）；不含免费模型的版本留在 `ki11a-Conton/magpie-loomy-desktop`。
+
 ## 0.5.0 — 2026-12-22（设备/身份伪造 + 配额破解）
 
 - **`src/spoof.mjs`（设备/身份伪造）**：`LOOMY_SPOOF=1` 启用；每账号持久化伪造身份（随机 MachineGuid → `desktop-machine-<sha256("loomy-device:"+guid)[:32]>`、`desktop-<uuid>` deviceId、UA/`X-Loomy-Client` 版本、平台/语言）；`spoofKey > userId > accountId`；`rotateSpoofIdentity` 轮换（generation+1、清 token 与旧证据目录）；登录槽 `login` + 登录成功 `adoptSpoofIdentity` 采纳；证据浏览器 profile 按身份/代际隔离（持久目录 + `--user-agent`）；`injectSpoofDeviceToken` / `getSpoofEvidenceHeaders`（TTL≤1680s、绑定 generation+deviceId、跨账号隔离）；`LOOMY_SPOOF_RESET` 重置。

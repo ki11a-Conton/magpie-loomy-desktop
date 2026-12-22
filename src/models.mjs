@@ -1,7 +1,7 @@
 // 模型目录：与桌面端一致，先 /desktop/models（Chromium session.fetch 风格头 + Bearer，不带 token 头）
 // → 回退 /models（token + Bearer，兼容老会话）→ 内置兜底。
 // 行类型 chat / image / video；chat 模型带 reasoning 档位与倍率。
-import { FALLBACK_CHAT_MODELS, FREE_MODEL_ID, FREE_MODEL_NAME, MODEL_BASE, REASONING_EFFORTS } from './constants.mjs'
+import { FALLBACK_CHAT_MODELS, FREE_MODEL_ID, FREE_MODEL_NAME, FREE_QWEN_MODEL_ID, FREE_QWEN_MODEL_NAME, MODEL_BASE, REASONING_EFFORTS } from './constants.mjs'
 import { chromiumHeaders } from './desktop-headers.mjs'
 import { clipText, isPlainObject } from './util.mjs'
 
@@ -84,13 +84,26 @@ export function buildChatModel({ id, name, context, output, image = false, effor
   }
 }
 
-/** 免费通道虚拟模型（/free/assistant/completion，0 积分；不支持工具与多模态）。 */
+/** 免费通道虚拟模型（purpose 0 积分全量 chat：assistant.completion → spark-x2.6）。 */
 export function freeChatModel() {
   return buildChatModel({
     id: FREE_MODEL_ID,
     name: FREE_MODEL_NAME,
-    context: 4096,
-    output: 256,
+    context: 1_048_576,
+    output: 131_072,
+    toolCall: false,
+    reasoning: false,
+    free: true,
+  })
+}
+
+/** 免费通道虚拟模型（purpose 0 积分全量 chat：assistant.asr-correct → qwen3.8-flash）。 */
+export function freeQwenModel() {
+  return buildChatModel({
+    id: FREE_QWEN_MODEL_ID,
+    name: FREE_QWEN_MODEL_NAME,
+    context: 1_000_000,
+    output: 131_072,
     toolCall: false,
     reasoning: false,
     free: true,
@@ -101,6 +114,7 @@ export function freeChatModel() {
 export function withFreeModel(models) {
   const out = { ...(models && typeof models === 'object' ? models : {}) }
   out[FREE_MODEL_ID] = freeChatModel()
+  out[FREE_QWEN_MODEL_ID] = freeQwenModel()
   return out
 }
 
@@ -120,6 +134,7 @@ export function fallbackModels() {
     })
   }
   out[FREE_MODEL_ID] = freeChatModel()
+  out[FREE_QWEN_MODEL_ID] = freeQwenModel()
   return out
 }
 

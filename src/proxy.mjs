@@ -15,6 +15,7 @@ import {
   DEFAULT_MAX_RATE_RETRIES,
   DEFAULT_MAX_RETRY_WAIT_MS,
   FREE_MODEL_ID,
+  FREE_PURPOSE_ROUTES,
   KERNEL_VALUE,
   LOOMY_SIZE_REFUSAL_TEXT,
   MODEL_BASE,
@@ -495,12 +496,12 @@ export function createModelFetch({
   }
 
   /** 发送前组装：限流自适应排队 + 认证 + 证据头 + 429/5xx/网络重试 + 401/100002 续期重放一次。 */
-  async function sendAuthorized({ authRef, url, method, body, purpose, chat = false, profile = 'chat', headersExtra = {}, accept, signal, label }) {
+  async function sendAuthorized({ authRef, url, method, body, purpose, chat = false, profile = 'chat', headersExtra = {}, accept, signal, label, skipEvidence = false }) {
     const limiter = getAccountLimiter(limiterKeyOf(authRef), limiterSettings)
     // 桌面端 createCoreFetch 只对 **POST + gU 白名单路径** 附设备证据（缓存、不等待）并 noteExecution；
     // 视频任务查询/内容 GET、models、cancel 等不带证据、也不触发采集。
     const relativeModelPath = modelPathOf(pathNameOf(url))
-    const evidenceEligible = String(method || '').toUpperCase() === 'POST' && MODEL_EVIDENCE_PATHS.some((pattern) => pattern.test(relativeModelPath))
+    const evidenceEligible = !skipEvidence && String(method || '').toUpperCase() === 'POST' && MODEL_EVIDENCE_PATHS.some((pattern) => pattern.test(relativeModelPath))
     let auth = authRef
     let authRetried = 0
     let rateRetries = 0
@@ -673,6 +674,62 @@ export function createModelFetch({
     return freeChatResponse({ content: result.content, usage: result.usage, stream, model: FREE_MODEL_ID, created: result.created, fallback })
   }
 
+  /** 给免费 purpose 响应打标（可同时标记为配额回退）。 */
+  function tagFreeResponse(response, purpose, fallback = false) {
+    const headers = new Headers(response.headers)
+    headers.set('x-loomy-free-channel', '1')
+    if (purpose) headers.set('x-loomy-free-purpose', purpose)
+    if (fallback) headers.set('x-loomy-free-fallback', '1')
+    headers.delete('content-length')
+    return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
+  }
+
+  /**
+   * 0 积分 purpose 全量 chat（assistant.completion → spark-x2.6）：普通模型配额耗尽时回退。
+   * 成功返回打标响应；失败返回 null（调用方继续回退 legacy 免费补全或返回原错误）。
+   */
+  async function freePurposeAnswer({ auth, body, signal, fallback = true }) {
+    const route = FREE_PURPOSE_ROUTES[FREE_MODEL_ID]
+    const base = String(auth?.modelBaseUrl || MODEL_BASE).replace(/\/+$/, '')
+    const outBody = { ...(body && typeof body === 'object' ? body : {}), model: route.model, ...(route.extra || {}) }
+    const { response } = await sendAuthorized({
+      authRef: auth,
+      url: `${base}/chat/completions`,
+      method: 'POST',
+      body: JSON.stringify(outBody),
+      purpose: route.purpose,
+      chat: true,
+      skipEvidence: true,
+      signal,
+      label: `free(${route.model})`,
+    })
+    const local = takeLocal(response)
+    if (local) return null
+    if (!response.ok) {
+      try { await response.body?.cancel?.() } catch { /* ignore */ }
+      return null
+    }
+    const contentType = String(response.headers.get('content-type') ?? '').toLowerCase()
+    if (contentType.includes('text/event-stream')) {
+      return tagFreeResponse(streamWithPoints(response), route.purpose, fallback)
+    }
+    const text = await response.text().catch(() => '')
+    if (authDeadFromEnvelopeText(text)) return null
+    const data = safeJsonParse(text)
+    if (isPlainObject(data) && Array.isArray(data.choices)) {
+      enrichPointsJson(data)
+      const headers = {
+        'content-type': contentType || 'application/json; charset=utf-8',
+        'cache-control': 'no-store',
+        'x-loomy-free-channel': '1',
+        'x-loomy-free-purpose': route.purpose,
+        ...(fallback ? { 'x-loomy-free-fallback': '1' } : {}),
+      }
+      return new Response(JSON.stringify(data), { status: response.status, headers })
+    }
+    return null
+  }
+
   async function handleChat({ authRef, url, bodyText, signal, inboundHeaders }) {
     let raw
     try {
@@ -687,12 +744,20 @@ export function createModelFetch({
     } catch (error) {
       return providerErrorResponse(400, clipErrorDetail(error))
     }
+    // 免费 purpose 路由（0 积分全量 chat）：
+    //  - loomy-free       → assistant.completion → spark-x2.6
+    //  - loomy-free-qwen  → assistant.asr-correct → qwen3.8-flash
+    // 支持带 provider 前缀（loomy-desktop/loomy-free）；LOOMY_DESKTOP_FREE_ONLY=1 时普通模型也走该通道。
+    const incomingModel = String(cleaned.body.model || '')
+    const bareModel = incomingModel.includes('/') ? incomingModel.slice(incomingModel.lastIndexOf('/') + 1) : incomingModel
+    let freeRoute = FREE_PURPOSE_ROUTES[bareModel] || null
+    if (!freeRoute && freeOnly) freeRoute = FREE_PURPOSE_ROUTES[FREE_MODEL_ID]
+    if (freeRoute) {
+      cleaned.body = { ...cleaned.body, model: freeRoute.model, ...(freeRoute.extra || {}) }
+      log?.(`[loomy-desktop] 免费 purpose 通道：${freeRoute.purpose} → ${freeRoute.model}`)
+    }
     const modelId = cleaned.body.model
     const stream = cleaned.body.stream !== false
-    // 免费通道：loomy-free 虚拟模型，或 LOOMY_DESKTOP_FREE_ONLY=1（全部 chat 走 0 积分通道）。
-    if (freeOnly || modelId === FREE_MODEL_ID || String(modelId || '').endsWith(`/${FREE_MODEL_ID}`)) {
-      return freeAnswer({ auth: authRef, body: cleaned.body, stream, failHard: true, signal })
-    }
     const base = String(authRef.modelBaseUrl || MODEL_BASE).replace(/\/+$/, '')
     const payloadText = JSON.stringify(cleaned.body)
     const requestBytes = Buffer.byteLength(payloadText)
@@ -702,9 +767,10 @@ export function createModelFetch({
       url: `${base}/chat/completions`,
       method: 'POST',
       body: payloadText,
-      // 真实桌面端 chat 请求不带 X-Loomy-Request-Purpose（抓包验证）；purpose 只用于图片/视频/标题等。
-      purpose: '',
+      // 普通 chat 不带 purpose；免费虚拟模型使用对应 0 积分 purpose（服务端按 purpose 强制路由）。
+      purpose: freeRoute ? freeRoute.purpose : '',
       chat: true,
+      skipEvidence: Boolean(freeRoute),
       headersExtra: { inboundHeaders },
       signal,
       label: `chat(${clipText(modelId, 40)})`,
@@ -720,8 +786,15 @@ export function createModelFetch({
       }
       const sizeMapped = mapSizeRefusal(response.status, text, requestBytes)
       if (sizeMapped) return sizeMapped
-      // 配额耗尽（402 / POINTS_* / 积分不足）：自动回退免费通道（0 积分），默认开启。
+      // 免费 purpose 直接调用失败（非登录失效）：回退 legacy 免费补全（分段续写）。
+      if (freeRoute) {
+        const legacy = await freeAnswer({ auth, body: cleaned.body, stream, failHard: false, fallback: true, signal })
+        if (legacy) return legacy
+      }
+      // 配额耗尽（402 / POINTS_* / 积分不足）：先回退免费 purpose 全量 chat（spark-x2.6, 0 积分），再回退 legacy 免费补全。
       if (freeFallback && isQuotaFailure(response.status, text)) {
+        const fp = await freePurposeAnswer({ auth, body: cleaned.body, signal, fallback: true })
+        if (fp) return fp
         const fb = await freeAnswer({ auth, body: cleaned.body, stream, failHard: false, fallback: true, signal })
         if (fb) return fb
       }
@@ -729,16 +802,21 @@ export function createModelFetch({
       return mapped.signInExpired ? signInExpiredResponse() : mapped.response
     }
     const contentType = String(response.headers.get('content-type') ?? '').toLowerCase()
-    if (contentType.includes('text/event-stream')) return streamWithPoints(response)
+    if (contentType.includes('text/event-stream')) {
+      const out = streamWithPoints(response)
+      return freeRoute ? tagFreeResponse(out, freeRoute.purpose, false) : out
+    }
     const text = await response.text().catch(() => '')
     if (authDeadFromEnvelopeText(text)) return signInExpiredResponse()
     const payload = safeJsonParse(text)
     if (isPlainObject(payload) && Array.isArray(payload.choices)) {
       enrichPointsJson(payload)
-      return new Response(JSON.stringify(payload), {
-        status: response.status,
-        headers: { 'content-type': contentType || 'application/json; charset=utf-8', 'cache-control': 'no-store' },
-      })
+      const headers = { 'content-type': contentType || 'application/json; charset=utf-8', 'cache-control': 'no-store' }
+      if (freeRoute) {
+        headers['x-loomy-free-channel'] = '1'
+        headers['x-loomy-free-purpose'] = freeRoute.purpose
+      }
+      return new Response(JSON.stringify(payload), { status: response.status, headers })
     }
     const mapped = errorFromEnvelopeText(response.status, text)
     return mapped.signInExpired ? signInExpiredResponse() : mapped.response

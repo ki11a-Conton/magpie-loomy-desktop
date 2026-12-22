@@ -1,22 +1,24 @@
-# magpie-loomy-desktop
+# magpie-loomy-desktop-free（Loomy Agent 免费模型版）
 
-[![CI](https://github.com/ki11a-Conton/magpie-loomy-desktop/actions/workflows/ci.yml/badge.svg)](https://github.com/ki11a-Conton/magpie-loomy-desktop/actions/workflows/ci.yml)
+[![CI](https://github.com/providers-aaaa/magpie-loomy-desktop-free/actions/workflows/ci.yml/badge.svg)](https://github.com/providers-aaaa/magpie-loomy-desktop-free/actions/workflows/ci.yml)
 
-**Loomy Agent（讯飞 Loomy 桌面端 2.0.2）的 magpie / OpenCode 供应商插件**，provider id：`loomy-desktop`。
+**Loomy Agent（讯飞 Loomy 桌面端 2.0.2）的 magpie / OpenCode 供应商插件·免费模型版**，provider id：`loomy-desktop`。
+（不含免费模型的版本在 `ki11a-Conton/magpie-loomy-desktop`；本仓库为私有仓库 `providers-aaaa/magpie-loomy-desktop-free`，安装需要组织成员身份。）
 
 把 Loomy 的官方模型（对话 / 图片 / 视频）通过 magpie 反代出来，同时提供：浏览器登录捕捉登录态、每日 / 永久 / 总积分显示、
 每日自动与手动签到、设备证据（腾讯图灵盾）采集、请求头与请求体对齐、提示词清洗、自适应限流与请求体上限处理、
 **每账号设备/身份伪造（`LOOMY_SPOOF=1`，机器 ID / 设备 ID / UA / 证据浏览器 profile / 证据 token 复用）**、
-**免费 0 积分补全通道 `loomy-free`（`/api/v1/free/assistant/completion` 分段续写，402/积分不足自动回退）**、
+**0 积分全量 chat 免费模型 `loomy-free`（purpose `assistant.completion` → spark-x2.6）与 `loomy-free-qwen`（purpose `assistant.asr-correct` → qwen3.8-flash）**、
+legacy 免费补全分段续写兜底（`/api/v1/free/assistant/completion`）、
 **积分农场（`loomy-farm` 一键收菜：首登 / 签到 / onboarding / 宠物奖励）**。
 
-> **非官方项目**：与讯飞 / Loomy 官方无关，未经官方授权或认可。协议来自对 Loomy 桌面端 2.0.2 的**针对性协议逆向**（插件所需登录/模型/积分/签到/设备证据链路）+ 真实账号抓包/黑盒验证，**不是**对整个客户端的完全逆向，也不包含服务端风控实现。
-> 使用第三方代理/逆向客户端可能违反服务条款并带来账号风险；是否使用、如何使用由你自行判断并承担风险。本项目按 MIT 许可提供，不附带任何担保。
-> 请勿用于批量注册、绕过配额、规避风控或任何滥用行为；建议只在你自己的账号、正常使用强度下使用。
+> 免费模型说明（2026-12-22 实测）：`X-Loomy-Request-Purpose: assistant.completion`/`pet.comment` 服务端强制路由到 spark-x2.6 且 0 积分；`assistant.asr-correct` 路由到 qwen3.8-flash 且 0 积分。长短任务实测 0 积分、21 分钟观测无延时扣分（`loomy-re/evidence/deepseek-free/free-purpose-delay-verify.md` 在工作区）。**deepseek-v4.1-flash 未被免费化**。spark 需带关闭思考字段才能拿到正文（插件已自动带上）。
 
-English summary: an unofficial magpie/OpenCode provider plugin for iFlytek Loomy desktop (2.0.2). It captures browser login state,
-proxies Loomy's chat/image/video models, shows daily/permanent/total points, handles daily & manual check-in, and reproduces the desktop
-client's request headers/body plus prompt cleaning and adaptive rate-limit handling. Use at your own risk; not affiliated with iFlytek/Loomy.
+> **非官方项目**：与讯飞 / Loomy 官方无关，未经官方授权或认可。协议来自对 Loomy 桌面端 2.0.2 的**针对性协议逆向**（插件所需登录/模型/积分/签到/设备证据链路）+ 真实账号抓包/黑盒验证。
+
+English summary: an unofficial magpie/OpenCode provider plugin for iFlytek Loomy desktop (2.0.2), free-model edition. It captures browser login state,
+proxies Loomy's chat/image/video models, adds free full-chat virtual models `loomy-free` (purpose `assistant.completion` → spark-x2.6) and `loomy-free-qwen`
+(purpose `assistant.asr-correct` → qwen3.8-flash) billed at 0 credits, shows points, handles check-in, and reproduces the desktop request headers/body plus prompt cleaning. Not affiliated with iFlytek/Loomy.
 
 ## 功能
 
@@ -27,7 +29,7 @@ client's request headers/body plus prompt cleaning and adaptive rate-limit handl
 - **反风控**：按真实桌面端抓包对齐请求头/请求体；设备证据（`X-Loomy-Device-Token` + `X-Loomy-Risk-Authorized`）；model-session 自动续期；自适应限流；请求体 3 MiB 上限处理。
 - **提示词清洗**：系统消息中的第三方编码代理身份句中性化、残留品牌名清理、零宽/控制字符清理、chat body 字段白名单、空 tools 删除；用户正文与工具调用不改写。
 - **设备/身份伪造（`LOOMY_SPOOF=1`）**：每账号独立持久化伪造身份（随机 MachineGuid → 同算法 `desktop-machine-…`、`desktop-<uuid>` 设备 ID、UA/`X-Loomy-Client`、独立证据浏览器 profile、证据 token 注入/复用）；登录身份槽可采纳为账号身份；账号卡片「轮换设备身份」一键换新（generation+1，旧设备证据失效）。详见 `docs/SPOOF-IDENTITY.md`。
-- **免费 0 积分通道 `loomy-free`**：虚拟模型 `/api/v1/free/assistant/completion`，单次 ≤15 completion tokens、`points_consumed=0`，插件分段续写拼接长答案；普通模型遇 402 / `POINTS_*` / 积分不足自动回退（`x-loomy-free-fallback: 1`），`LOOMY_DESKTOP_FREE_ONLY=1` 可全部走免费通道。
+- **0 积分全量 chat 免费模型**：虚拟模型 `loomy-free`（`X-Loomy-Request-Purpose: assistant.completion` → spark-x2.6，自动带关闭思考字段，完整长回答）与 `loomy-free-qwen`（`assistant.asr-correct` → qwen3.8-flash）；`usage.points_consumed=0`、`credit=0`，流式/非流式都支持。普通模型遇 402 / `POINTS_*` / 积分不足自动回退：先走免费 purpose 全量 chat（spark-x2.6，`x-loomy-free-fallback: 1`），失败再回退 legacy 免费补全（`/api/v1/free/assistant/completion` 分段续写，单次≤15 tokens、`NO_SUGGESTION` 停止）。`LOOMY_DESKTOP_FREE_ONLY=1` 可让全部 chat 走免费 purpose 全量 chat。
 - **积分农场**：账号卡片「一键收菜」（`loomy-farm`）与 `LOOMY_DESKTOP_AUTO_FARM=1` 自动收首登 / onboarding / 宠物奖励；奖励路径附设备证据，遇安全验证返回待验证提示。详见 `docs/SPOOF-QUOTA.md` 与 `docs/SPOOF-DELIVERY.md`。
 
 ## 环境要求
@@ -41,17 +43,17 @@ client's request headers/body plus prompt cleaning and adaptive rate-limit handl
 ### 方式 1：直接从 GitHub 安装（推荐）
 
 ```powershell
-magpie plugin add github:ki11a-Conton/magpie-loomy-desktop
+magpie plugin add github:providers-aaaa/magpie-loomy-desktop-free
 ```
 
-magpie 会从仓库当前代码加载插件（`package.json`、`index.mjs`、`src/` 都在仓库根目录，无需构建）。
+> 本仓库是 **private** 仓库，需要 `providers-aaaa` 组织成员身份；magpie 会从仓库当前代码加载插件（`package.json`、`index.mjs`、`src/` 都在仓库根目录，无需构建）。
 
 ### 方式 2：下载 Release 压缩包
 
-从 [Releases](https://github.com/ki11a-Conton/magpie-loomy-desktop/releases) 下载 `magpie-loomy-desktop-v<版本>.zip`，解压后：
+从 [Releases](https://github.com/providers-aaaa/magpie-loomy-desktop-free/releases) 下载 `magpie-loomy-desktop-free-v<版本>.zip`，解压后：
 
 ```powershell
-magpie plugin add .\magpie-loomy-desktop
+magpie plugin add .\magpie-loomy-desktop-free
 ```
 
 本插件**没有发布到 npm**；`magpie://plugin?name=...` 链接不适用。安装后 `magpie plugin` 应能看到 `Loomy Agent`（`loomy-desktop`）。
@@ -107,10 +109,11 @@ magpie plugin add .\magpie-loomy-desktop
 | chat | `spark-x2.6`、`deepseek-v4.1-flash-1214`、`Hy4-Flash`、`GLM-5.3-Flash`、`qwen3.8-flash`、`auto` |
 | image | `doubao-seedream-5.5`、`Hy-Image-3.5-preview`、`doubao-seedream-5-lite` |
 | video | `seedance-2-0-fast`、`seedance-2-0`、`seedance-2-5` |
-| free（虚拟） | `loomy-free` —— 免费补全通道（`/api/v1/free/assistant/completion`，0 积分，单次≤15 tokens，分段续写，不支持工具/多模态） |
+| free（虚拟） | `loomy-free` —— 0 积分全量 chat（purpose `assistant.completion` → spark-x2.6，自动关闭思考）；`loomy-free-qwen` —— 0 积分全量 chat（purpose `assistant.asr-correct` → qwen3.8-flash） |
 
-- `loomy-free` 由插件加在真实目录之后（`withFreeModel`）；线上目录拉取失败时，兜底目录也包含它。普通模型遇 402 / `POINTS_*` / 积分不足会自动回退到免费通道（默认开；`LOOMY_DESKTOP_FREE_FALLBACK=0` 关闭）。
-- 免费通道实测：`continue` 每次 15 completion_tokens 上限、`points_consumed:0`；返回字面量 `NO_SUGGESTION` 时停止；分段续写默认 8 段（`LOOMY_FREE_MAX_SEGMENTS`）。
+- 两个免费模型由插件加在真实目录之后（`withFreeModel`）；线上目录拉取失败时，兜底目录也包含它们。普通模型遇 402 / `POINTS_*` / 积分不足会自动回退：先走免费 purpose 全量 chat（spark-x2.6），失败再回退 legacy 免费补全（默认开；`LOOMY_DESKTOP_FREE_FALLBACK=0` 关闭）。
+- 免费 purpose 实测（2026-12-22）：短问答与长任务（spark 3505 字 / 2379 tokens、qwen 2901 字正文 / 3365 tokens）均 `points_consumed=0`、余额不变、by-chat 无流水；21 分钟观测未见延时扣分。spark-x2.6 默认会把 max_tokens 花在 reasoning 上，插件自动附加 `enable_thinking:false`、`thinking:{type:"disabled"}`、`chat_template_kwargs:{enable_thinking:false}`、`reasoning:{effort:"off"}`、`reasoning_effort:"none"`。
+- legacy 免费补全（仅在 purpose 通道失败时兜底）：`continue` 每次约 15 completion_tokens、`points_consumed:0`，返回 `NO_SUGGESTION` 停止，分段续写默认 8 段（`LOOMY_FREE_MAX_SEGMENTS`，上限 256）。
 
 - 类型以目录里的 `capabilities.output_modalities` 为准：含 `text` → chat、含 `image` → image、含 `video` → video（线上有些视频模型的 `type` 写成 `chat`，不能只看 `type`）。真实 `/desktop/models` 行没有 `outputTypes/inputTypes`，按 `capabilities.*_modalities` 回退解析（0.4.0 修复；此前真实 12 个模型会被误归为 chat）。
 - 倍率取 `display_multiplier`（名称里的 `(x…)` 兼容），聊天 `token_pricing` 与图片 `image_pricing.points_per_image` 保留到模型条目（`tokenPricing` / `imagePricing`）。
@@ -125,7 +128,7 @@ magpie plugin add .\magpie-loomy-desktop
 - **积分**：`GET /api/workspace/auth/points-summary` → 每日积分 / 永久积分 / 全部总积分三个窗口（`balance` + `balanceText`，标「今日已签到 / 今日待签到 / 签到未开放」）；这些窗口 `aside: true`，只展示，不参与 magpie 路由限流。Cookie 失效时回退到网关 `/api/v2/points/records` 的余额（缺签到状态）。
 - **配额农场（`loomy-farm`）**：`POST points/first-login`、`points/daily-check-in`、`points/activation`、`points/redemption-codes/redeem`、`onboarding/tasks/complete`、`pet-work/rewards`；`src/quotafarm.mjs` 负责编排、幂等、错误分类与配额耗尽检测。账号卡片动作「一键收菜（首登/签到/任务）」；`LOOMY_DESKTOP_AUTO_FARM=1` 时 `auth.checkin` 签到后顺带收首登/onboarding/宠物奖励（签到仍走原 Geetest 流程）。
 - **配额实测（2026-12-22）**：签到日期只能是今天（明天/昨天 → 409 `DAILY_CHECK_IN_DATE_CHANGED`；非法日期 400）；今日重放幂等；`points/first-login` 重放返回 `alreadyProcessed:true`；`onboarding/tasks/complete` 重放返回 `alreadyCompleted:true`、未知 key 400。单账号重复领奖不可行；账号配额是账号级，轮换设备身份不会重置。
-- **免费通道验证**：`live-proxy-free.mjs`（`LOOMY_SPOOF=1`，走完整 `createModelFetch`）非流式 / 流式 `loomy-free` 均 200，`usage.credit=0`，余额 `permanent 11555 / daily 4656` 不变；对应真机探针脚本位于工作区 `loomy-re/probe/spoof/`（研究记录，未随插件包发布）。
+- **免费 purpose 验证（真机，0 积分）**：`loomy-free` 非流式/流式 → spark-x2.6 完整回答（`usagePoints=0, credit=0, purpose=assistant.completion`）；`loomy-free-qwen` → qwen3.8-flash（`purpose=assistant.asr-correct`）；请求前后与 15s 后余额均为 `daily 4618 / permanent 11555`。更早的 `live-proxy-free.mjs` 验证 legacy 免费补全也已并入兜底。
 - **每日自动签到**：magpie 每个北京日调用一次 `auth.checkin`；先读摘要，今天已签 → `done`；未签则先走 `headersForGrant`（silent 证据 → 最多等 12s）再 `POST /api/workspace/points/daily-check-in`（带风控证据头）；返回 `FREE_REWARD_VERIFICATION_REQUIRED` 时默认自动打开本地 Geetest 验证页（`LOOMY_DESKTOP_AUTO_OPEN_VERIFY=0` 可关闭，改为提示手动点「立即签到」）。自动签到不自动弹设备证据同意页；需要用户同意时提示手动点「立即签到」。
 - **手动签到**：账号卡片 / 额度区的「立即签到」按钮；需要极验时：本地页加载 `https://static.geetest.com/v4/gt4.js`、`initGeetest4({product:'bind'})`，用户完成验证后插件调 `POST /api/workspace/points/reward-verification/verify`，再带 `X-Loomy-Reward-Verification` 重放签到；被要求设备证据同意时打开系统默认浏览器证据页并等待（最多 120s）。
 - **设备证据（腾讯图灵盾）**：与桌面端一致，**优先 silent 无头 Chrome 采集**（`requests {silent:true}` → 无头/隐藏 Chromium 加载官方证据页 `openUrl`，不注入 Cookie、不点击任何按钮 → 2s 轮询 `result` → `complete`）；对已同意过的账号实测约 5.6–7.9s 拿到 `X-Loomy-Device-Token` + `X-Loomy-Risk-Authorized: true`（约 28 分钟有效，`lead = min(3min+rand·3min, 剩余寿命/2)`）。只有服务端返回 `403 DEVICE_EVIDENCE_CONSENT_REQUIRED` 时才回退到系统默认浏览器交互式同意（30 分钟冷却）；`headersForGrant`（奖励路径）先缓存、无缓存时触发 silent 并等待 12s；模型请求只对 POST 命中 `MODEL_EVIDENCE_PATHS` 的路径附缓存证据并触发后台 silent 预热。`LOOMY_DESKTOP_EVIDENCE_SILENT=0` 可关闭 silent（回到交互式）；`LOOMY_DESKTOP_AUTO_EVIDENCE=0` 关闭聊天请求的后台 silent 预热（签到仍按需）。完整说明见 [docs/PROTOCOL.md](docs/PROTOCOL.md)。
@@ -210,16 +213,16 @@ magpie plugin add .\magpie-loomy-desktop
 | `LOOMY_SPOOF_DIR` | `<LOOMY_DESKTOP_DATA>/spoof` | spoof 存储根目录 |
 | `LOOMY_SPOOF_LOGIN_KEY` | `login` | 登录前使用的身份槽（登录成功后采纳为账号身份） |
 | `LOOMY_SPOOF_APP_VERSION` / `_CHROMIUM_VERSION` / `_ELECTRON_VERSION` / `_PLATFORM` / `_LANG` | 2.0.2 默认 | 身份 UA/`X-Loomy-Client` 字段（保持默认以匹配 2.0.2 mark） |
-| `LOOMY_DESKTOP_FREE_FALLBACK` | `1` | 402 / `POINTS_*` / 积分不足自动回退免费通道 |
-| `LOOMY_DESKTOP_FREE_ONLY` | `0` | `1` 时全部 chat 都走免费通道（0 积分） |
-| `LOOMY_FREE_MAX_SEGMENTS` | `8` | 免费通道单次回答最多分段调用数（上限 256） |
+| `LOOMY_DESKTOP_FREE_FALLBACK` | `1` | 402 / `POINTS_*` / 积分不足自动回退：先免费 purpose 全量 chat（spark-x2.6），失败再 legacy 免费补全 |
+| `LOOMY_DESKTOP_FREE_ONLY` | `0` | `1` 时全部 chat 都走免费 purpose 全量 chat（spark-x2.6，0 积分，模型被改写为 spark） |
+| `LOOMY_FREE_MAX_SEGMENTS` | `8` | legacy 免费补全单次回答最多分段调用数（上限 256） |
 | `LOOMY_DESKTOP_AUTO_FARM` | `0` | `1` 时每日签到后自动收首登/onboarding/宠物奖励 |
 
 ## 验证摘要
 
 详见 [docs/VALIDATION.md](docs/VALIDATION.md)。
 
-- `npx --yes bun test`：**223 pass / 0 fail / 1791 expect**（9 个文件：index / limiter / headers / mark / sidecar / attribution / spoof / free / quotafarm）。新增：spoof 身份伪造 37、free 免费通道 17、quotafarm 78。
+- `npx --yes bun test`：**225 pass / 0 fail / 1815 expect**（9 个文件：index / limiter / headers / mark / sidecar / attribution / spoof / free / quotafarm）。新增：spoof 身份伪造 37、free 免费模型 19、quotafarm 78。
 - 真机（2026-12-22，真实账号）：
   - 设备/身份伪造（`LOOMY_SPOOF=1`）：`WorkspaceClient({spoofKey}).pointsSummary()` 200、`auth/model-session` ok、模型目录 12 个、`/api/auth/desktop/requests` 用伪造 machineDeviceId → `deviceIdUsed:true`；
   - 免费通道：`/free/assistant/completion` 实测 0 积分（`points_consumed:0`）、单次≤15 tokens、可分段续写（4 段拼「杭州…」、8 段 51 tokens）；`createModelFetch` 端到端 `loomy-free` 非流式+流式均 200，余额不变（permanent 11555 / daily 4656）；
@@ -235,7 +238,7 @@ magpie plugin add .\magpie-loomy-desktop
 ## 已知边界 / 未验证项
 
 - **设备/身份伪造**：`LOOMY_SPOOF=1` 仅伪造客户端可生成的字段（machineDeviceId、`X-Loomy-Device-ID`、UA/`X-Loomy-Client`、证据浏览器 profile、证据 token 注入/复用）；`X-Loomy-Device-Token`/Cookie/model-session 由服务端签发，不能凭空伪造。**身份轮换不会重置账号配额**（配额为账号级，已实测）。`X-Loomy-Risk-Authorized` 单独无 token 是否被接受、服务端对 deviceId 一致性的校验强度仍是黑盒（见 `docs/SPOOF-IDENTITY.md` H1–H9）。改 `LOOMY_SPOOF_APP_VERSION` 会让 UA/`X-Loomy-Client` 与 2.0.2 mark 脱节，建议保持 2.0.2。
-- **免费通道（`loomy-free`）**：`/api/v1/free/assistant/completion` 是输入补全形态——单次硬顶 15 completion_tokens、无工具/多模态/长上下文、可能返回 `NO_SUGGESTION`（停止并报错）；长回答靠分段续写（默认 8 次调用），质量/速度低于正常模型。服务端是否对免费端点另有限流未测。
+- **免费模型（`loomy-free` / `loomy-free-qwen`）**：靠服务端 purpose 路由（`assistant.completion`/`pet.comment` → spark-x2.6；`assistant.asr-correct` → qwen3.8-flash），响应 `model` 会被服务端强制改写，不能选 deepseek；工具调用/多模态未验证（模型配置为不支持工具）。21 分钟延时扣分观测未见异常（见工作区 `loomy-re/evidence/deepseek-free/free-purpose-delay-verify.md`）；小时级/日终结算与服务端后续改配置无法在本次观测窗口排除。legacy 免费补全为输入补全形态：单次硬顶 15 completion_tokens、`NO_SUGGESTION` 停止，仅作兜底。
 - **配额农场**：`pet-work/rewards` 参数形状未在客户端主 chunk 找到（空 body 400）；`points/activation`、`redemption-codes/redeem` 缺有效码未实测；`inviteeReward/inviterReward/registerReward` 实测为 0。`FREE_REWARD_VERIFICATION_REQUIRED` 在插件里返回 needs-verification（未把 Geetest 回调接进 `createQuotaFarm`）。单账号无法重复领奖（服务端幂等/日期校验实测）；多账号需自行在 magpie 登录（注册仍需真实手机号/微信）。
 - **traceparent mark**：2.0.2 的算法/key 已还原（纯 JS）；若 Loomy 升级到其它版本/轮换 key，插件只对 2.0.2 启用，版本不符自动回退普通 traceparent（不伪造）。服务端是否实际校验 mark/时间窗容差未知（带 mark 真实 chat 200）。
 - **模型 TLS / 头顺序**：Node sidecar 可让模型请求 TLS/JA3、HTTP/1.1、头顺序与桌面 Node fetch 一致；未装 Node 24 + undici 7.21 时回退 Bun（TLS 指纹不同、头按名称排序）。sidecar 依赖系统 Node，非捆绑；原生 Windows/macOS/Linux 其它 Node 版本未验证。
@@ -264,7 +267,7 @@ src/
   desktop-headers.mjs     Node/Chromium 线上默认头与 Loomy UA
   attribution.mjs         安装归因（channel/visitedId）只读解析（Windows marker / macOS dmg）
   spoof.mjs               设备/身份伪造（per-account profile、轮换、UA、证据浏览器隔离、token 注入）
-  free-channel.mjs        proxy 免费通道（loomy-free 分段续写 + 0 积分响应）
+  free-channel.mjs        legacy 免费补全（/free/assistant/completion 分段续写）与 0 积分响应
   quotafarm.mjs           配额农场（首登/签到/onboarding/宠物奖励/免费补全/配额耗尽分类）
   client-mark.mjs         2.0.2 traceparent native mark（纯 JS 复刻）
   errors.mjs              错误响应与信封解析

@@ -1,5 +1,7 @@
 # Loomy 设备/身份伪造 + 配额破解 —— 交付说明
 
+> **0.6.0 更新（免费模型版）**：`loomy-free` 改为 0 积分 purpose 全量 chat（`assistant.completion` → spark-x2.6，自动关闭思考），并新增 `loomy-free-qwen`（`assistant.asr-correct` → qwen3.8-flash，0 积分）；legacy `/free/assistant/completion` 分段续写保留为回退。deepseek-v4.1-flash 未被免费化，调查见 `docs/bypass-deepseek-free/README.md`；免费 purpose 的 21 分钟延时扣分验证见工作区 `loomy-re/evidence/deepseek-free/free-purpose-delay-verify.md`。
+
 日期：2026-12-22
 
 范围：在已完成的反代插件（`magpie-loomy-desktop/`，provider id `loomy-desktop`）之上，新增：

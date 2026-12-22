@@ -190,11 +190,15 @@ describe('free-channel: 配额错误判定 / 响应形状', () => {
 })
 
 describe('proxy: 免费模型与配额回退', () => {
-  test('loomy-free 模型直接走免费通道（0 积分）', async () => {
+  test('loomy-free 走 purpose 免费全量 chat（assistant.completion → spark-x2.6，0 积分）', async () => {
     const calls = []
     const fetchImpl = async (url, init) => {
       calls.push({ url, init })
-      return freeJson('免费回答')
+      return jsonRes({
+        id: 'cht-free-purpose', object: 'chat.completion', model: 'spark-x2.6',
+        choices: [{ index: 0, message: { role: 'assistant', content: '免费回答' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 5, completion_tokens: 4, total_tokens: 9, points_consumed: 0 },
+      })
     }
     const proxyFetch = createModelFetch({ getAuth: async () => baseAuth(), sessions: sessions(), fetchImpl, env: { LOOMY_DESKTOP_FREE_FALLBACK: '1' }, log: () => {} })
     const res = await proxyFetch(`${MODEL_BASE}/chat/completions`, {
@@ -204,20 +208,92 @@ describe('proxy: 免费模型与配额回退', () => {
     })
     expect(res.status).toBe(200)
     expect(res.headers.get('x-loomy-free-channel')).toBe('1')
+    expect(res.headers.get('x-loomy-free-purpose')).toBe('assistant.completion')
     const j = await res.json()
     expect(j.choices[0].message.content).toBe('免费回答')
     expect(j.usage.credit).toBe(0)
-    expect(calls.length).toBeGreaterThanOrEqual(1)
-    expect(calls.every((c) => c.url === FREE_URL)).toBe(true)
+    expect(calls).toHaveLength(1)
+    expect(calls[0].url).toBe(`${MODEL_BASE}/chat/completions`)
     expect(calls[0].init.headers.Authorization).toBe('Bearer tok-free')
     expect(calls[0].init.headers['X-Loomy-Client']).toBe('loomy-desktop/2.0.2')
+    expect(calls[0].init.headers['X-Loomy-Request-Purpose']).toBe('assistant.completion')
+    const sent = JSON.parse(calls[0].init.body)
+    expect(sent.model).toBe('spark-x2.6')
+    expect(sent.enable_thinking).toBe(false)
+    expect(sent.thinking).toEqual({ type: 'disabled' })
+    expect(sent.messages).toEqual([{ role: 'user', content: '你好' }])
   })
 
-  test('402 积分不足自动回退免费通道（非流式）', async () => {
+  test('loomy-free-qwen 走 purpose 免费全量 chat（assistant.asr-correct → qwen3.8-flash，0 积分）', async () => {
     const calls = []
     const fetchImpl = async (url, init) => {
       calls.push({ url, init })
-      if (url.includes('/free/assistant/completion')) return freeJson('回退答案')
+      return jsonRes({
+        id: 'cht-free-qwen', object: 'chat.completion', model: 'qwen3.8-flash',
+        choices: [{ index: 0, message: { role: 'assistant', content: '千问回答' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8, points_consumed: 0 },
+      })
+    }
+    const proxyFetch = createModelFetch({ getAuth: async () => baseAuth(), sessions: sessions(), fetchImpl, env: { LOOMY_DESKTOP_FREE_FALLBACK: '1' }, log: () => {} })
+    const res = await proxyFetch(`${MODEL_BASE}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'loomy-desktop/loomy-free-qwen', stream: false, messages: [{ role: 'user', content: '你好' }] }),
+    })
+    expect(res.status).toBe(200)
+    expect(res.headers.get('x-loomy-free-purpose')).toBe('assistant.asr-correct')
+    const j = await res.json()
+    expect(j.choices[0].message.content).toBe('千问回答')
+    expect(j.usage.credit).toBe(0)
+    expect(calls).toHaveLength(1)
+    expect(calls[0].init.headers['X-Loomy-Request-Purpose']).toBe('assistant.asr-correct')
+    const sent = JSON.parse(calls[0].init.body)
+    expect(sent.model).toBe('qwen3.8-flash')
+  })
+
+  test('402 积分不足自动回退免费 purpose 全量 chat（spark-x2.6）', async () => {
+    const calls = []
+    const fetchImpl = async (url, init) => {
+      calls.push({ url, init })
+      const h = init.headers || {}
+      if (url === `${MODEL_BASE}/chat/completions` && h['X-Loomy-Request-Purpose'] === 'assistant.completion') {
+        return jsonRes({
+          id: 'cht-free-fallback', object: 'chat.completion', model: 'spark-x2.6',
+          choices: [{ index: 0, message: { role: 'assistant', content: '回退答案' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 5, completion_tokens: 4, total_tokens: 9, points_consumed: 0 },
+        })
+      }
+      return jsonRes({ error: { message: '积分余额不足', type: 'provider_error' } }, 402)
+    }
+    const proxyFetch = createModelFetch({ getAuth: async () => baseAuth(), sessions: sessions(), fetchImpl, env: { LOOMY_DESKTOP_FREE_FALLBACK: '1' }, log: () => {} })
+    const res = await proxyFetch(`${MODEL_BASE}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'spark-x', stream: false, messages: [{ role: 'user', content: '你好' }] }),
+    })
+    expect(res.status).toBe(200)
+    expect(res.headers.get('x-loomy-free-fallback')).toBe('1')
+    expect(res.headers.get('x-loomy-free-purpose')).toBe('assistant.completion')
+    const j = await res.json()
+    expect(j.choices[0].message.content).toBe('回退答案')
+    expect(calls).toHaveLength(2)
+    expect(calls[0].url).toBe(`${MODEL_BASE}/chat/completions`)
+    expect(calls[0].init.headers['X-Loomy-Request-Purpose']).toBeUndefined()
+    expect(calls[1].url).toBe(`${MODEL_BASE}/chat/completions`)
+    expect(calls[1].init.headers['X-Loomy-Request-Purpose']).toBe('assistant.completion')
+    expect(JSON.parse(calls[1].init.body).model).toBe('spark-x2.6')
+    expect(calls.some((c) => c.url === FREE_URL)).toBe(false)
+  })
+
+  test('402 回退：purpose 全量通道失败时落到 legacy 免费补全', async () => {
+    const calls = []
+    const fetchImpl = async (url, init) => {
+      calls.push({ url, init })
+      const h = init.headers || {}
+      if (url === FREE_URL) return freeJson('旧通道答案')
+      if (url === `${MODEL_BASE}/chat/completions` && h['X-Loomy-Request-Purpose'] === 'assistant.completion') {
+        return jsonRes({ error: { message: '免费能力业务参数无效', type: 'invalid_request_error' } }, 400)
+      }
       return jsonRes({ error: { message: '积分余额不足', type: 'provider_error' } }, 402)
     }
     const proxyFetch = createModelFetch({ getAuth: async () => baseAuth(), sessions: sessions(), fetchImpl, env: { LOOMY_DESKTOP_FREE_FALLBACK: '1' }, log: () => {} })
@@ -229,10 +305,10 @@ describe('proxy: 免费模型与配额回退', () => {
     expect(res.status).toBe(200)
     expect(res.headers.get('x-loomy-free-fallback')).toBe('1')
     const j = await res.json()
-    expect(j.choices[0].message.content).toBe('回退答案')
-    expect(calls.length).toBeGreaterThanOrEqual(2)
+    expect(j.choices[0].message.content).toBe('旧通道答案')
     expect(calls[0].url).toBe(`${MODEL_BASE}/chat/completions`)
-    expect(calls.slice(1).every((c) => c.url === FREE_URL)).toBe(true)
+    expect(calls[1].init.headers['X-Loomy-Request-Purpose']).toBe('assistant.completion')
+    expect(calls.some((c) => c.url === FREE_URL)).toBe(true)
   })
 
   test('正常请求不受影响；关闭回退时不走免费通道', async () => {
