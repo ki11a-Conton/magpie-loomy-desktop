@@ -69,9 +69,9 @@ magpie plugin add .\magpie-loomy-desktop-free
 ### A. 浏览器登录（自动捕捉登录态）
 
 1. magpie → Loomy Agent → 登录 → **「Loomy 浏览器登录（自动捕捉登录态）」**。
-2. 插件用本机 Chrome/Edge 打开一个专用窗口（独立 profile：`~/.config/magpie/loomy-desktop/browser-profile`）。
-3. 在窗口里完成 Loomy 登录；插件自动读取 `loomy_web_session` → `auth/me` → `auth/model-session`，无需手动复制。
-4. 同时会在默认浏览器打开本地状态页显示进度，成功后自动结束。
+2. 插件用本机 Chrome/Edge 打开一个**普通专用窗口**（独立 profile：`~/.config/magpie/loomy-desktop/browser-profile`；**不启用 CDP/远程调试**，`navigator.webdriver=false`，避免 Loomy/极验风控把登录窗口判成自动化环境，导致“短信安全验证未通过 / 收不到验证码”）。
+3. 在窗口中完成手机号、**极验滑块安全验证**和短信验证码（或微信扫码）；登录后插件从 profile 的 Cookie DB 检测到 `loomy_web_session`，关闭该窗口，再用同一 profile 的 CDP 会话只读 Cookie → `auth/me` → `auth/model-session`，无需手动复制。
+4. 同时会在默认浏览器打开本地状态页显示进度，成功后自动结束。若短信安全验证仍失败，可改用下方「登录令牌粘贴」在你自己日常使用的浏览器里登录。
 
 需要本机有 Chrome/Edge；授权页可能自动跳转 `loomy-desktop://auth/callback`（可能把 Loomy 客户端拉起一次，不影响已写入的 Cookie）；登录窗口 10 分钟内有效。
 

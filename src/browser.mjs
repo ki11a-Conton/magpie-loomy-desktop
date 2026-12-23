@@ -45,10 +45,81 @@ export function findChromiumExecutable({ env = process.env } = {}) {
   return ''
 }
 
+export function loginBrowserLaunchArgs({ profileDir, url }) {
+  // 登录/极验用「干净」Chrome：不带 --remote-debugging-port 等自动化参数。
+  // 保留普通浏览器外观（不禁扩展/不同步），避免 Loomy/极验风控把登录窗口判成自动化环境。
+  return [
+    `--user-data-dir=${profileDir}`,
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--window-size=1180,860',
+    ...(url ? ['--new-window', url] : []),
+  ]
+}
+
+export function cookieDbCandidates(profileDir) {
+  return [
+    path.join(profileDir, 'Default', 'Network', 'Cookies'),
+    path.join(profileDir, 'Default', 'Cookies'),
+  ]
+}
+
+/**
+ * 登录窗口 profile 的 Cookies 数据库里是否出现指定 Cookie（只查行，不读值、不打印）。
+ * 优先用 node:sqlite 查真实行（Bun 1.5 / Node 24 均可用）；不可用时退回字节扫描。
+ */
+export async function cookieDbHasName(profileDir, name, { host = '' } = {}) {
+  const wanted = String(name ?? '')
+  if (!profileDir || !wanted) return false
+  const dbs = cookieDbCandidates(profileDir).filter((file) => {
+    try { return fs.statSync(file).isFile() } catch { return false }
+  })
+  try {
+    const { DatabaseSync } = await import('node:sqlite')
+    for (const file of dbs) {
+      let db
+      try {
+        db = new DatabaseSync(file, { readOnly: true })
+        const rows = host
+          ? db.prepare("SELECT cast(expires_utc as text) AS exp FROM cookies WHERE name = ? AND (host_key = ? OR host_key = ?)").all(wanted, host, `.${host}`)
+          : db.prepare("SELECT cast(expires_utc as text) AS exp FROM cookies WHERE name = ?").all(wanted)
+        // Chrome Cookie 的 expires_utc：1601-01-01 起的微秒数；0 表示会话 Cookie（有效）。排除已过期行，避免误判。
+        const nowMicros = (BigInt(Date.now()) + 11644473600000n) * 1000n
+        for (const row of rows) {
+          let exp = 0n
+          try { exp = BigInt(String(row?.exp ?? '0')) } catch { exp = 0n }
+          if (exp > 0n && exp <= nowMicros) continue
+          return true
+        }
+      } catch { /* busy or no cookies table yet → try next / next poll */ } finally {
+        try { db?.close() } catch { /* ignore */ }
+      }
+    }
+    return false
+  } catch { /* node:sqlite not available → byte scan */ }
+  const needle = Buffer.from(wanted, 'utf8')
+  for (const base of cookieDbCandidates(profileDir)) {
+    for (const suffix of ['', '-wal', '-journal']) {
+      try {
+        const file = base + suffix
+        const st = fs.statSync(file)
+        if (!st.isFile() || st.size <= 0 || st.size > 64 * 1024 * 1024) continue
+        if (fs.readFileSync(file).includes(needle)) return true
+      } catch { /* next */ }
+    }
+  }
+  return false
+}
+
 export function browserLaunchArgs({ profileDir, url }) {
   return [
     '--remote-debugging-port=0',
     '--remote-allow-origins=*',
+    // Chrome 159 仅凭 --remote-debugging-port 就会把 navigator.webdriver 置为 true，Loomy 登录/短信安全验证会因此判环境不安全并拒绝发码。
+    // 保留 CDP 自动读 Cookie 的能力，同时关闭 AutomationControlled 指纹（实测 navigator.webdriver=false）。
+    '--disable-blink-features=AutomationControlled',
+    // Chrome 159 仅凭 --remote-debugging-port 就会把 navigator.webdriver 置为 true，Loomy 登录/短信安全验证会因此判环境不安全并拒绝发码。
+    // 保留 CDP 自动读 Cookie 的能力，同时关闭 AutomationControlled 指纹（实测 navigator.webdriver=false）。
     `--user-data-dir=${profileDir}`,
     '--no-first-run',
     '--no-default-browser-check',
@@ -186,11 +257,11 @@ function enqueue(fn) {
  * 启动 CDP 浏览器并返回控制器。调用方必须 finally close()。
  * @returns {Promise<{port:number, profileDir:string, navigate(url:string):Promise<void>, openTab(url:string):Promise<void>, cookiesFor(urls:string[]):Promise<Array<object>>, setCookie(cookie:object):Promise<void>, currentUrl():Promise<string>, evaluate(expression:string):Promise<any>, close():Promise<void>}>}
  */
-export async function launchBrowser({ url = 'about:blank', timeoutMs = 30_000, signal, env = process.env, keepOpen = false } = {}) {
+export async function launchBrowser({ url = 'about:blank', timeoutMs = 30_000, signal, env = process.env, keepOpen = false, profileDir: givenProfileDir = '' } = {}) {
   return enqueue(async () => {
     const executable = findChromiumExecutable({ env })
     if (!executable) throw new Error('没有找到 Chrome / Edge（可用环境变量 LOOMY_DESKTOP_BROWSER 指定可执行文件）')
-    const profileDir = browserProfileDir()
+    const profileDir = givenProfileDir || browserProfileDir()
     try { fs.rmSync(path.join(profileDir, 'DevToolsActivePort'), { force: true }) } catch { /* ignore */ }
     const child = spawn(executable, browserLaunchArgs({ profileDir, url }), {
       stdio: 'ignore',
@@ -303,6 +374,10 @@ export async function launchBrowser({ url = 'about:blank', timeoutMs = 30_000, s
           const result = await conn.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })
           return result?.result?.value
         },
+        async send(method, params = {}) {
+          const conn = await connectPage()
+          return conn.send(method, params)
+        },
         close,
       }
       return controller
@@ -314,6 +389,70 @@ export async function launchBrowser({ url = 'about:blank', timeoutMs = 30_000, s
       throw new Error(`启动浏览器失败：${clipText(error?.message ?? error, 200)}`)
     }
   })
+}
+
+/**
+ * 登录专用浏览器（两阶段）：
+ *  1) 先以「干净」Chrome/Edge 打开授权页（无 --remote-debugging-port，navigator.webdriver=false），
+ *     用户在普通窗口里完成手机号、滑块安全验证与短信验证码；避免 Loomy/极验把 CDP 窗口判成不安全环境。
+ *  2) 轮询 profile 的 Cookies DB，出现 loomy_web_session 后关闭干净窗口，再用同一 profile 以 CDP 启动
+ *     （只用于读取已登录的 Cookie，不再经过登录/验证码页）。
+ * 返回对象与 launchBrowser 控制器兼容：cookiesFor(urls) / close()。
+ */
+export async function launchLoginBrowser({
+  url = 'about:blank',
+  timeoutMs = 30_000,
+  env = process.env,
+  cookieName = 'loomy_web_session',
+  cookieHost = 'loomy.xunfei.cn',
+  profileDir: givenProfileDir = '',
+} = {}) {
+  const executable = findChromiumExecutable({ env })
+  if (!executable) throw new Error('没有找到 Chrome / Edge（可用环境变量 LOOMY_DESKTOP_BROWSER 指定可执行文件）')
+  const profileDir = givenProfileDir || browserProfileDir()
+  try { fs.mkdirSync(profileDir, { recursive: true }) } catch { /* Chrome 会自行创建 */ }
+  const child = spawn(executable, loginBrowserLaunchArgs({ profileDir, url }), {
+    stdio: 'ignore',
+    windowsHide: false,
+    detached: false,
+  })
+  child.on('error', () => {})
+  const exited = new Promise((resolve) => child.once('exit', () => resolve(true)))
+  let cleanClosed = false
+  let cdp = null
+  let closePromise = null
+  const closeClean = async () => {
+    if (cleanClosed) return
+    cleanClosed = true
+    try {
+      if (child.exitCode === null && !child.killed) killTree(child)
+    } catch { /* already gone */ }
+    await Promise.race([exited, sleep(1200)])
+  }
+  return {
+    profileDir,
+    executable,
+    async cookiesFor(urls) {
+      if (cdp) return cdp.cookiesFor(urls)
+      const found = await cookieDbHasName(profileDir, cookieName, { host: cookieHost })
+      if (!found) {
+        if (cleanClosed || child.exitCode !== null) throw new Error('登录窗口已关闭（未检测到登录 Cookie）')
+        return []
+      }
+      // 登录成功：关闭普通窗口，改用 CDP 读 Cookie（第二阶段不再经过登录/验证码页面）
+      await closeClean()
+      cdp = await launchBrowser({ url: 'about:blank', timeoutMs, env, profileDir })
+      return cdp.cookiesFor(urls)
+    },
+    async close() {
+      if (closePromise) return closePromise
+      closePromise = (async () => {
+        await closeClean()
+        if (cdp) await cdp.close().catch(() => {})
+      })()
+      return closePromise
+    },
+  }
 }
 
 /** 打开用户默认浏览器（非 CDP）；返回是否成功发起。 */

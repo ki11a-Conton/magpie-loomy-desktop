@@ -1,8 +1,8 @@
 // 浏览器登录：
-//  1. 自动捕捉：启动本机 Chrome/Edge（CDP，专用 profile）打开 Loomy 桌面授权页，
-//     登录完成后从浏览器读取 loomy_web_session，再换 model-session。
+//  1. 自动捕捉：以普通 Chrome/Edge 窗口（无 CDP/无 webdriver，避免 Loomy/极验判环境不安全）打开授权页，
+//     登录完成后从 profile 的 Cookie DB 检测到 loomy_web_session，再用 CDP 读取 Cookie，换 model-session。
 //  2. 粘贴登录令牌：授权的页面点「复制登录令牌」，粘贴 loomy-desktop://auth/callback?...。
-import { launchBrowser } from './browser.mjs'
+import { launchLoginBrowser } from './browser.mjs'
 import { COOKIE_NAME, WORKSPACE_BASE } from './constants.mjs'
 import { pageShell, sendHtml, sendJson, startLocalServer } from './local-server.mjs'
 import { clipText, sleep } from './util.mjs'
@@ -49,7 +49,7 @@ function loginPage(state) {
     body: `
       <h1>Loomy 浏览器登录</h1>
       <p id="msg">${state.phase === 'done' ? '登录成功，可以关闭本页。' : '正在打开专用登录窗口…'}</p>
-      <p class="muted">在自动弹出的 Chrome/Edge 窗口中完成 Loomy 登录（手机短信验证码或微信）。登录完成后本插件会自动读取 <code>loomy_web_session</code> 并继续，无需手动复制。</p>
+      <p class="muted">在自动弹出的 Chrome/Edge 普通窗口中完成 Loomy 登录（手机短信验证码或微信；短信前需完成滑块安全验证）。登录完成后本插件会自动读取 <code>loomy_web_session</code> 并继续，无需手动复制。</p>
       <p class="muted">如果窗口没有出现，请确认本机装有 Chrome 或 Edge；也可以改用「Loomy 登录令牌粘贴」方式。</p>`,
     script: `
       (async () => {
@@ -77,7 +77,7 @@ export async function startAutoLogin({
   workspaceBase = WORKSPACE_BASE,
   fetchImpl = fetch,
   log = () => {},
-  launch = launchBrowser,
+  launch = launchLoginBrowser,
   evidence = null,
 } = {}) {
   const login = await startDesktopLogin({ workspaceBase, fetchImpl })
@@ -104,7 +104,7 @@ export async function startAutoLogin({
     if (!browserPromise) {
       state.phase = 'starting'
       state.message = '正在启动专用登录窗口…'
-      browserPromise = launch({ url: login.authorizeUrl, timeoutMs: 30_000 }).then((browser) => {
+      browserPromise = launch({ url: login.authorizeUrl, timeoutMs: 30_000, cookieName: COOKIE_NAME }).then((browser) => {
         state.phase = 'waiting'
         state.message = '请在专用浏览器窗口中完成 Loomy 登录（登录后自动继续）'
         return browser
