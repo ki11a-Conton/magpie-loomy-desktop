@@ -2,6 +2,16 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/)。
 
+## 0.6.1 — 2026-12-23（登录改为免滑块短信 / 移除浏览器登录 + 免费额度修复）
+
+- **登录**：
+  - 新增并设为默认：**Loomy 短信验证码登录（免滑块，推荐）**——移植社区插件 `@magpie-community/opencode-loomy-auth` 的 `account.xfinfr.com/login/phone/{sendMsgCode,checkCode}` 两步 + HMAC-SHA1 九段签名，6 位验证码换 14 天 `model-session`，不经过带极验滑块的网页登录；可同时填 `loomy_web_session`（积分/签到用）。
+  - **移除浏览器登录（自动捕捉登录态）**：极验滑块在插件打开的窗口里反复「安全验证未通过」；相关 `startAutoLogin`/登录专用浏览器代码已删除。保留「登录令牌粘贴（回调链接）」与「网页 Cookie 粘贴」两种方式。
+- **修复每日免费额度用尽卡死**：上游 429「今日免费次数已用完，请明天再试」不再当作普通限流重试/进账号冷却（原来会挂起最长 5 分钟并连带堵住付费模型）；现在立即返回 400 `loomy_free_calls_exhausted`，不重试、不影响同账号付费模型，也不触发 magpie 整账号 quota rest。免费 purpose 有**每账号每日免费次数**（spark/qwen 共享，北京时间 0 点重置）与**短时 90 次/60 秒/账号**限流；README 已补充说明。
+- **安全/稳定性**：CDP 启动参数加 `--disable-blink-features=AutomationControlled`（webdriver=false）；新增登录、Cookie DB、短信登录 HMAC 等测试；全量 **232 pass / 0 fail**。
+- **其它**：README 安装地址改为 `magpie plugin add git+ssh://git@github.com/providers-aaaa/magpie-loomy-desktop-free`（private 仓库）；`package.json` repository.url 同步为 SSH 地址。
+- **保留 0.6.0 的免费模型**：`loomy-free`（`assistant.completion` → spark-x2.6，0 积分全量 chat）与 `loomy-free-qwen`（`assistant.asr-correct` → qwen3.8-flash，0 积分）；deepseek-v4.1-flash 仍未免费。
+
 ## 0.6.0 — 2026-12-22（免费模型版：0 积分全量 chat + 0 积分 qwen）
 
 - **免费模型升级（真机 0 积分，长/短任务 + 21 分钟观测无延时扣分）**：
