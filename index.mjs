@@ -1,7 +1,8 @@
 // @ki11a-conton/opencode-loomy-desktop-auth — Loomy Agent（讯飞 Loomy 桌面端 v2.0.2）的 magpie/OpenCode 供应商插件。
 //
 // 能力：
-//  - 浏览器登录：自动捕捉（CDP 启动 Chrome/Edge，读 loomy_web_session）/ 粘贴登录令牌（loomy-desktop://auth/callback?...）
+//  - 短信验证码登录：account.xfinfr.com HMAC 签名两步（社区插件同款，免滑块）；可同时填 loomy_web_session
+//  - 浏览器登录：普通 Chrome/Edge 窗口（无 CDP/无 webdriver，避免极验判环境不安全）自动捕捉 loomy_web_session；粘贴登录令牌 / Cookie
 //  - 反代全部 Loomy 官方模型：chat completions、image generations、videos
 //  - 积分展示：每日积分 / 永久积分 / 全部总积分
 //  - 每日自动签到（auth.checkin）+ 手动签到（卡片按钮 auth.action，含 Geetest 安全验证页）
@@ -19,6 +20,7 @@ import {
 } from './src/constants.mjs'
 import { EvidenceManager } from './src/evidence.mjs'
 import { startAutoLogin, startPasteLogin, toAuthSuccess } from './src/login.mjs'
+import { startSmsLogin, normalizePhone, webSessionInput } from './src/account-login.mjs'
 import { fallbackModels, fetchModelCatalog, withFreeModel } from './src/models.mjs'
 import { createPointsService, CHECKIN_ACTION, _internal as pointsInternal } from './src/points.mjs'
 import { createModelFetch } from './src/proxy.mjs'
@@ -108,6 +110,31 @@ export function LoomyDesktopAuthPlugin(input = {}) {
     maxConcurrency: 64,
     refreshLead: 5 * 60 * 1000,
     methods: [
+      {
+        type: 'oauth',
+        label: 'Loomy 短信验证码登录（免滑块，推荐）',
+        prompts: [
+          {
+            type: 'text',
+            key: 'phone',
+            message: '手机号（中国大陆 11 位）',
+            validate: (v) => (normalizePhone(v) ? undefined : '请填写 11 位中国大陆手机号'),
+          },
+          {
+            type: 'password',
+            key: 'webSession',
+            message: '网页会话 loomy_web_session（可选；积分/签到要用：loomy.xunfei.cn 网页登录后从浏览器 Cookie 复制）',
+            required: false,
+            validate: (v) => {
+              const raw = String(v ?? '').trim()
+              if (!raw) return undefined
+              const parsed = webSessionInput(raw)
+              return parsed.error || undefined
+            },
+          },
+        ],
+        authorize: async (inputs) => startSmsLogin({ inputs, fetchImpl: fetch, log }),
+      },
       {
         type: 'oauth',
         label: 'Loomy 浏览器登录（自动捕捉登录态）',

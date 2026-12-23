@@ -80,7 +80,7 @@ const fakeClient = () => {
 // ── plugin shape / config ──────────────────────────────────────────────────
 
 describe('plugin shape and config', () => {
-  test('declares provider, models, three OAuth login methods, checkin and actions', async () => {
+  test('declares provider, models, four OAuth login methods, checkin and actions', async () => {
     const hooks = await LoomyDesktopAuthPlugin({ client: fakeClient().client, magpie: { cardActions: true } })
     const cfg = {}
     await hooks.config(cfg)
@@ -89,9 +89,10 @@ describe('plugin shape and config', () => {
     expect(cfg.provider[_internal.PROVIDER_ID].api).toBe(MODEL_BASE)
     expect(Object.keys(cfg.provider[_internal.PROVIDER_ID].models).length).toBeGreaterThan(0)
     expect(hooks.auth.provider).toBe('loomy-desktop')
-    expect(hooks.auth.methods).toHaveLength(3)
+    expect(hooks.auth.methods).toHaveLength(4)
     expect(hooks.auth.methods.every((m) => m.type === 'oauth')).toBe(true)
     expect(hooks.auth.methods.map((m) => m.label)).toEqual([
+      'Loomy 短信验证码登录（免滑块，推荐）',
       'Loomy 浏览器登录（自动捕捉登录态）',
       'Loomy 登录令牌粘贴（回调链接）',
       'Loomy 网页 Cookie 粘贴（loomy_web_session）',

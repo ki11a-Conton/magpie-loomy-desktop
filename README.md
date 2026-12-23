@@ -61,12 +61,19 @@ magpie plugin add .\magpie-loomy-desktop-free
 本插件**没有发布到 npm**；`magpie://plugin?name=...` 链接不适用。安装后 `magpie plugin` 应能看到 `Loomy Agent`（`loomy-desktop`）。
 如果之前装过同 provider id 的其它版本，先 `magpie plugin remove loomy-desktop` 再装。
 
-## 登录（三选一）
+## 登录（四选一）
 
-都走 Loomy 官方桌面授权页：`https://loomy.xunfei.cn/auth/desktop/authorize?...`（手机短信验证码 / 微信扫码；登录自动注册）。
-三种方式等价，最终都得到 `loomy_web_session` Cookie，再换取 `model-session`。
+- **A. 短信验证码登录（免滑块，推荐）**：直接调 Loomy 账号域 `account.xfinfr.com/login/phone/{sendMsgCode,checkCode}`（社区插件 `@magpie-community/opencode-loomy-auth` 同款、HMAC-SHA1 签名），**不经过带极验滑块的网页授权页**；6 位验证码换 14 天 `model-session`。可同时填 `loomy_web_session`（可选，积分/签到用）。
+- **B / C / D** 走 Loomy 官方桌面授权页：`https://loomy.xunfei.cn/auth/desktop/authorize?...`（手机短信验证码 / 微信扫码；登录自动注册），最终得到 `loomy_web_session` Cookie，再换取 `model-session`。
 
-### A. 浏览器登录（自动捕捉登录态）
+### A. 短信验证码登录（免滑块，推荐）
+
+1. magpie → Loomy Agent → 登录 → **「Loomy 短信验证码登录（免滑块，推荐）」**。
+2. 填手机号（可选同时填 `loomy_web_session`）→ 插件调用 `account.xfinfr.com/login/phone/sendMsgCode` 发码（HMAC-SHA1 九段签名，与社区插件一致）→ 输入收到的 6 位验证码。
+3. 插件调 `checkCode` 换取 14 天 `model-session`（`access`）；如同时填了网页会话，则积分/签到也可用。
+4. 不打开浏览器、不经过极验滑块。若一直收不到短信，改用下方 B（普通浏览器/令牌粘贴）或 D（粘贴 Cookie）。
+
+### B. 浏览器登录（自动捕捉登录态）
 
 1. magpie → Loomy Agent → 登录 → **「Loomy 浏览器登录（自动捕捉登录态）」**。
 2. 插件用本机 Chrome/Edge 打开一个**普通专用窗口**（独立 profile：`~/.config/magpie/loomy-desktop/browser-profile`；**不启用 CDP/远程调试**，`navigator.webdriver=false`，避免 Loomy/极验风控把登录窗口判成自动化环境，导致“短信安全验证未通过 / 收不到验证码”）。
@@ -75,15 +82,15 @@ magpie plugin add .\magpie-loomy-desktop-free
 
 需要本机有 Chrome/Edge；授权页可能自动跳转 `loomy-desktop://auth/callback`（可能把 Loomy 客户端拉起一次，不影响已写入的 Cookie）；登录窗口 10 分钟内有效。
 
-### B. 登录令牌粘贴（回调链接）
+### C. 登录令牌粘贴（回调链接）
 
 1. 选 **「Loomy 登录令牌粘贴（回调链接）」**，打开给出的授权页并登录。
 2. 登录成功后复制页面 / 地址栏中的 `loomy-desktop://auth/callback?code=…&request_id=…&state=…` 链接，粘贴进 magpie。
 3. 插件校验后调 `POST /api/auth/desktop/token` 换取会话，保存 `Set-Cookie` 里的 `loomy_web_session`。
 
-> 如果浏览器自动拉起 Loomy 客户端并消耗了回调 code，粘贴会失败——改用方式 A 或 C。
+> 如果浏览器自动拉起 Loomy 客户端并消耗了回调 code，粘贴会失败——改用方式 A、B 或 D。
 
-### C. 粘贴网页 Cookie（`loomy_web_session`）
+### D. 粘贴网页 Cookie（`loomy_web_session`）
 
 1. 在已登录 `https://loomy.xunfei.cn` 的浏览器里：开发者工具 → Application/存储 → Cookies → 复制 `loomy_web_session` 的值。
 2. 在 magpie 里选 **「Loomy 网页 Cookie 粘贴（loomy_web_session）」**，粘贴并确认。
@@ -94,7 +101,7 @@ magpie plugin add .\magpie-loomy-desktop-free
 - 保存在 magpie 自己的账号库（`plugin-auth.json`），与其它供应商账号同一机制；字段包括 `access`（模型 session）、`cookie`（`loomy_web_session`）、`userId`、`phone`、`deviceId`。
 - 浏览器 profile 与设备证据缓存（`device-evidence.json`）默认在 `~/.config/magpie/loomy-desktop/`。
 - 插件不向第三方发送你的登录态；所有请求只发往 Loomy 官方域名。
-- 插件不会自动读取 Loomy 桌面端已登录的 Cookie；要复用桌面端登录态，请用方式 C（手动粘贴 Cookie）或重新登录一次。
+- 插件不会自动读取 Loomy 桌面端已登录的 Cookie；要复用桌面端登录态，请用方式 D（手动粘贴 Cookie）或重新登录一次（方式 A 免滑块短信登录）。
 
 ## 模型
 
