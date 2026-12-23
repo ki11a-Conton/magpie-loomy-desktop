@@ -2,6 +2,15 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/)。
 
+## 0.5.1 — 2026-12-23（登录修复：免滑块短信登录 / 移除浏览器登录）
+
+- **新增免滑块短信验证码登录（默认方式）**：移植社区插件 `@magpie-community/opencode-loomy-auth` 的 `account.xfinfr.com/login/phone/{sendMsgCode,checkCode}` 两步 + HMAC-SHA1 九段签名（AK/SK/appid 客户端内置常量），6 位验证码换 14 天 `model-session`；不经过带极验滑块的网页授权页、不打开浏览器。可同时填 `loomy_web_session`（可选，积分/签到用）。
+- **移除浏览器登录（自动捕捉登录态）**：插件窗口里极验滑块反复「安全验证未通过」；删除 `startAutoLogin` / 登录专用浏览器代码（`launchLoginBrowser` 等）。保留「登录令牌粘贴（回调链接）」与「网页 Cookie 粘贴（loomy_web_session）」两种方式。
+- **浏览器相关**：CDP 启动参数增加 `--disable-blink-features=AutomationControlled`（`navigator.webdriver=false`）；`browser.mjs` 保留通用 CDP 控制（设备证据/调试），删除登录专用 helper；`scripts/live-probe.mjs` 移除 auto 登录分支。
+- **文档**：README 登录章节改为三选一（A 免滑块短信 / B 令牌粘贴 / C Cookie 粘贴），删除浏览器登录说明；登录种子说明改为 paste only。
+- **测试**：新增 `sms-login.test.mjs`（5 个测试）与 `browser.test.mjs`（1 个测试）；更新 `index.test.mjs` 登录方法断言；全量测试见下。
+- 注意：本仓库为**不含 0.6.x 免费模型升级**的版本（无 `loomy-free` 全量 chat purpose 路由 / `loomy-free-qwen`）；免费模型版在 `providers-aaaa/magpie-loomy-desktop-free` v0.6.1。
+
 ## 0.5.0 — 2026-12-22（设备/身份伪造 + 配额破解）
 
 - **`src/spoof.mjs`（设备/身份伪造）**：`LOOMY_SPOOF=1` 启用；每账号持久化伪造身份（随机 MachineGuid → `desktop-machine-<sha256("loomy-device:"+guid)[:32]>`、`desktop-<uuid>` deviceId、UA/`X-Loomy-Client` 版本、平台/语言）；`spoofKey > userId > accountId`；`rotateSpoofIdentity` 轮换（generation+1、清 token 与旧证据目录）；登录槽 `login` + 登录成功 `adoptSpoofIdentity` 采纳；证据浏览器 profile 按身份/代际隔离（持久目录 + `--user-agent`）；`injectSpoofDeviceToken` / `getSpoofEvidenceHeaders`（TTL≤1680s、绑定 generation+deviceId、跨账号隔离）；`LOOMY_SPOOF_RESET` 重置。

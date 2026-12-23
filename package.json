@@ -1,6 +1,6 @@
 {
   "name": "@ki11a-conton/opencode-loomy-desktop-auth",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Loomy Agent 官方模型反代：登录、积分/签到、设备证据 silent、native mark、Node sidecar、图片改图/视频取消、安装归因、提示词清洗、设备/身份伪造与配额破解（loomy-free 免费通道 + 积分农场）",
   "author": "ki11a-Conton",
   "license": "MIT",

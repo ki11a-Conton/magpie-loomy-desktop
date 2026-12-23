@@ -12,7 +12,7 @@ import {
 } from './src/constants.mjs'
 import { LoomyApiError } from './src/errors.mjs'
 import { EvidenceManager, validateEvidenceUrl } from './src/evidence.mjs'
-import { startAutoLogin, startPasteLogin } from './src/login.mjs'
+import { startPasteLogin } from './src/login.mjs'
 import { fetchModelCatalog, normalizeDesktopModels, normalizeGatewayModels } from './src/models.mjs'
 import { buildUsageWindows, classifyCheckinError, createPointsService, normalizeSummary } from './src/points.mjs'
 import { asOpenAIVideo, createModelFetch, loomyVideoBody, modelHeaders, streamWithPoints } from './src/proxy.mjs'
@@ -92,7 +92,7 @@ describe('plugin shape and config', () => {
     expect(hooks.auth.methods).toHaveLength(3)
     expect(hooks.auth.methods.every((m) => m.type === 'oauth')).toBe(true)
     expect(hooks.auth.methods.map((m) => m.label)).toEqual([
-      'Loomy 浏览器登录（自动捕捉登录态）',
+      'Loomy 短信验证码登录（免滑块，推荐）',
       'Loomy 登录令牌粘贴（回调链接）',
       'Loomy 网页 Cookie 粘贴（loomy_web_session）',
     ])

@@ -1,5 +1,5 @@
 // 最小 Chromium CDP 控制器：启动本机 Chrome/Edge、读/写 Cookie、打开标签页、关闭浏览器。
-// 用途：浏览器登录自动捕捉 loomy_web_session、设备证据页面采集、Geetest 验证页兜底。
+// 用途：设备证据页面采集、Geetest 验证页兜底、通用调试（登录已改用免滑块短信/令牌/Cookie，不再用浏览器登录）。
 // 同一时刻只允许一个浏览器实例占用插件 profile（串行队列）。
 import { execFileSync, spawn } from 'node:child_process'
 import fs from 'node:fs'
@@ -49,6 +49,11 @@ export function browserLaunchArgs({ profileDir, url }) {
   return [
     '--remote-debugging-port=0',
     '--remote-allow-origins=*',
+    // Chrome 159 仅凭 --remote-debugging-port 就会把 navigator.webdriver 置为 true，Loomy 登录/短信安全验证会因此判环境不安全并拒绝发码。
+    // 保留 CDP 自动读 Cookie 的能力，同时关闭 AutomationControlled 指纹（实测 navigator.webdriver=false）。
+    '--disable-blink-features=AutomationControlled',
+    // Chrome 159 仅凭 --remote-debugging-port 就会把 navigator.webdriver 置为 true，Loomy 登录/短信安全验证会因此判环境不安全并拒绝发码。
+    // 保留 CDP 自动读 Cookie 的能力，同时关闭 AutomationControlled 指纹（实测 navigator.webdriver=false）。
     `--user-data-dir=${profileDir}`,
     '--no-first-run',
     '--no-default-browser-check',
@@ -186,11 +191,11 @@ function enqueue(fn) {
  * 启动 CDP 浏览器并返回控制器。调用方必须 finally close()。
  * @returns {Promise<{port:number, profileDir:string, navigate(url:string):Promise<void>, openTab(url:string):Promise<void>, cookiesFor(urls:string[]):Promise<Array<object>>, setCookie(cookie:object):Promise<void>, currentUrl():Promise<string>, evaluate(expression:string):Promise<any>, close():Promise<void>}>}
  */
-export async function launchBrowser({ url = 'about:blank', timeoutMs = 30_000, signal, env = process.env, keepOpen = false } = {}) {
+export async function launchBrowser({ url = 'about:blank', timeoutMs = 30_000, signal, env = process.env, keepOpen = false, profileDir: givenProfileDir = '' } = {}) {
   return enqueue(async () => {
     const executable = findChromiumExecutable({ env })
     if (!executable) throw new Error('没有找到 Chrome / Edge（可用环境变量 LOOMY_DESKTOP_BROWSER 指定可执行文件）')
-    const profileDir = browserProfileDir()
+    const profileDir = givenProfileDir || browserProfileDir()
     try { fs.rmSync(path.join(profileDir, 'DevToolsActivePort'), { force: true }) } catch { /* ignore */ }
     const child = spawn(executable, browserLaunchArgs({ profileDir, url }), {
       stdio: 'ignore',
@@ -302,6 +307,10 @@ export async function launchBrowser({ url = 'about:blank', timeoutMs = 30_000, s
           const conn = await connectPage()
           const result = await conn.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })
           return result?.result?.value
+        },
+        async send(method, params = {}) {
+          const conn = await connectPage()
+          return conn.send(method, params)
         },
         close,
       }

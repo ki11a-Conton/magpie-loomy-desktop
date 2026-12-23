@@ -61,6 +61,7 @@ export async function openHeadlessEvidenceWindow({
     ...(headless ? ['--headless=new'] : ['--window-position=-32000,-32000']),
     '--remote-debugging-port=0',
     '--remote-allow-origins=*',
+    '--disable-blink-features=AutomationControlled',
     `--user-data-dir=${profileDir}`,
     ...(typeof userAgent === 'string' && userAgent ? [`--user-agent=${userAgent}`] : []),
     '--no-first-run',
