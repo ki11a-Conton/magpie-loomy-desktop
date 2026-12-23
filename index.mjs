@@ -2,7 +2,7 @@
 //
 // 能力：
 //  - 短信验证码登录：account.xfinfr.com HMAC 签名两步（社区插件同款，免滑块）；可同时填 loomy_web_session
-//  - 浏览器登录：普通 Chrome/Edge 窗口（无 CDP/无 webdriver，避免极验判环境不安全）自动捕捉 loomy_web_session；粘贴登录令牌 / Cookie
+//  - 粘贴登录令牌（loomy-desktop://auth/callback?...）/ 粘贴 loomy_web_session Cookie（登录取代原浏览器登录）
 //  - 反代全部 Loomy 官方模型：chat completions、image generations、videos
 //  - 积分展示：每日积分 / 永久积分 / 全部总积分
 //  - 每日自动签到（auth.checkin）+ 手动签到（卡片按钮 auth.action，含 Geetest 安全验证页）
@@ -19,7 +19,7 @@ import {
   WORKSPACE_BASE,
 } from './src/constants.mjs'
 import { EvidenceManager } from './src/evidence.mjs'
-import { startAutoLogin, startPasteLogin, toAuthSuccess } from './src/login.mjs'
+import { startPasteLogin, toAuthSuccess } from './src/login.mjs'
 import { startSmsLogin, normalizePhone, webSessionInput } from './src/account-login.mjs'
 import { fallbackModels, fetchModelCatalog, withFreeModel } from './src/models.mjs'
 import { createPointsService, CHECKIN_ACTION, _internal as pointsInternal } from './src/points.mjs'
@@ -134,11 +134,6 @@ export function LoomyDesktopAuthPlugin(input = {}) {
           },
         ],
         authorize: async (inputs) => startSmsLogin({ inputs, fetchImpl: fetch, log }),
-      },
-      {
-        type: 'oauth',
-        label: 'Loomy 浏览器登录（自动捕捉登录态）',
-        authorize: async () => startAutoLogin({ workspaceBase: WORKSPACE_BASE, log, evidence }),
       },
       {
         type: 'oauth',

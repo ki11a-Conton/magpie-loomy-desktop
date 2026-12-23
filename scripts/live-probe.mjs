@@ -45,29 +45,18 @@ async function main() {
   log('Loomy Agent 真机探测')
   log(`工作区：${WORKSPACE_BASE}    模型通道：${MODEL_BASE}`)
 
-  let flow
-  if (wantAuto) {
-    const { startAutoLogin } = await import('../src/login.mjs')
-    flow = await startAutoLogin({ workspaceBase: WORKSPACE_BASE, log })
-    log(flow.instructions)
-    log(`（状态页：${flow.url}；自动打开的浏览器窗口里完成登录即可）`)
-  } else {
-    flow = await startPasteLogin({ workspaceBase: WORKSPACE_BASE, log })
-    log('\n1) 在浏览器打开下面的登录页，完成短信/微信登录：')
-    log(`   ${flow.url}`)
-    log('2) 登录成功后点页面上的「复制登录令牌」（loomy-desktop://auth/callback?...），或复制地址栏里的该链接。')
-    const rl = readline.createInterface({ input, output })
-    let pasted = ''
-    try {
-      pasted = await rl.question('\n把登录令牌粘贴到这里后回车：\n> ')
-    } finally {
-      rl.close()
-    }
-    const auth = await flow.callback(pasted.trim())
-    return runWithAuth(auth)
+  const flow = await startPasteLogin({ workspaceBase: WORKSPACE_BASE, log })
+  log('\n1) 在浏览器打开下面的登录页，完成短信/微信登录：')
+  log(`   ${flow.url}`)
+  log('2) 登录成功后点页面上的「复制登录令牌」（loomy-desktop://auth/callback?...），或复制地址栏里的该链接。')
+  const rl = readline.createInterface({ input, output })
+  let pasted = ''
+  try {
+    pasted = await rl.question('\n把登录令牌粘贴到这里后回车：\n> ')
+  } finally {
+    rl.close()
   }
-  // auto 流程
-  const auth = await flow.callback()
+  const auth = await flow.callback(pasted.trim())
   return runWithAuth(auth)
 }
 
