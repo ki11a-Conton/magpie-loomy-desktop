@@ -345,6 +345,56 @@ describe('proxy: 免费模型与配额回退', () => {
     expect(calls).toHaveLength(2)
   })
 
+  test('免费 purpose 已下线（400）：显式免费模型默认明确报错，不静默降级到 legacy', async () => {
+    const calls = []
+    const fetchImpl = async (url, init) => {
+      calls.push({ url, init })
+      const h = init.headers || {}
+      if (h['X-Loomy-Request-Purpose'] === 'assistant.asr-correct') {
+        return jsonRes({ error: { message: '该功能用途已下线，请升级客户端', type: 'invalid_request_error' } }, 400)
+      }
+      return freeJson('不应该被调用')
+    }
+    const env = { LOOMY_DESKTOP_FREE_FALLBACK: '1', LOOMY_DESKTOP_MAX_RATE_RETRIES: '0', LOOMY_DESKTOP_MAX_WAIT_MS: '1000' }
+    const proxyFetch = createModelFetch({ getAuth: async () => baseAuth(), sessions: sessions(), fetchImpl, env, log: () => {} })
+    const res = await proxyFetch(`${MODEL_BASE}/chat/completions`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'loomy-free-qwen', stream: false, messages: [{ role: 'user', content: '你好' }] }),
+    })
+    expect(res.status).toBe(400)
+    expect(res.headers.get('x-loomy-free-retired')).toBe('1')
+    const j = await res.json()
+    expect(j.error.code).toBe('loomy_free_purpose_retired')
+    expect(j.error.message).toContain('已下线')
+    expect(calls).toHaveLength(1)
+    expect(calls.some((c) => c.url === FREE_URL)).toBe(false)
+  })
+
+  test('免费 purpose 已下线：显式 LOOMY_DESKTOP_FREE_LEGACY_FALLBACK=1 才回退 legacy（带 fallback=legacy 标记）', async () => {
+    const calls = []
+    const fetchImpl = async (url, init) => {
+      calls.push({ url, init })
+      const h = init.headers || {}
+      if (url === FREE_URL) return freeJson('legacy 补全答案')
+      if (h['X-Loomy-Request-Purpose'] === 'assistant.asr-correct') {
+        return jsonRes({ error: { message: '该功能用途已下线，请升级客户端', type: 'invalid_request_error' } }, 400)
+      }
+      return jsonRes({ error: { message: 'unexpected', type: 'invalid_request_error' } }, 500)
+    }
+    const env = { LOOMY_DESKTOP_FREE_FALLBACK: '1', LOOMY_DESKTOP_FREE_LEGACY_FALLBACK: '1', LOOMY_DESKTOP_MAX_RATE_RETRIES: '0', LOOMY_DESKTOP_MAX_WAIT_MS: '1000' }
+    const proxyFetch = createModelFetch({ getAuth: async () => baseAuth(), sessions: sessions(), fetchImpl, env, log: () => {} })
+    const res = await proxyFetch(`${MODEL_BASE}/chat/completions`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'loomy-free-qwen', stream: false, messages: [{ role: 'user', content: '你好' }] }),
+    })
+    expect(res.status).toBe(200)
+    expect(res.headers.get('x-loomy-free-fallback')).toBe('legacy')
+    expect(res.headers.get('x-loomy-free-model')).toBe('loomy-free')
+    const j = await res.json()
+    expect(j.choices[0].message.content).toBe('legacy 补全答案')
+    expect(calls.some((c) => c.url === FREE_URL)).toBe(true)
+  })
+
   test('正常请求不受影响；关闭回退时不走免费通道', async () => {
     const calls = []
     const fetchImpl = async (url) => {

@@ -12,7 +12,9 @@
 legacy 免费补全分段续写兜底（`/api/v1/free/assistant/completion`）、
 **积分农场（`loomy-farm` 一键收菜：首登 / 签到 / onboarding / 宠物奖励）**。
 
-> 免费模型说明（2026-12-22 实测）：`X-Loomy-Request-Purpose: assistant.completion`/`pet.comment` 服务端强制路由到 spark-x2.6 且 0 积分；`assistant.asr-correct` 路由到 qwen3.8-flash 且 0 积分。长短任务实测 0 积分、21 分钟观测无延时扣分（`loomy-re/evidence/deepseek-free/free-purpose-delay-verify.md` 在工作区）。**deepseek-v4.1-flash 未被免费化**。spark 需带关闭思考字段才能拿到正文（插件已自动带上）。
+> **2026-12-24 重要变化（上游下线免费 purpose）**：Loomy 已下线 `assistant.asr-correct` / `pet.comment`（返回 400「该功能用途已下线，请升级客户端」），`assistant.completion` 也改为 400「输入补全请使用专用接口 /api/v1/free/assistant/completion」。因此 `loomy-free` / `loomy-free-qwen` 的 purpose 全量 chat 通道目前**不可用**（插件默认明确报错 `loomy_free_purpose_retired`，不再静默降级）；legacy `/api/v1/free/assistant/completion` 仍可用（spark-x2.6、0 积分、每次约 15 tokens 分段续写）。需要临时回退可设 `LOOMY_DESKTOP_FREE_LEGACY_FALLBACK=1`（响应头 `x-loomy-free-fallback: legacy`）。
+
+> 免费模型说明（2026-12-22 实测，已过期）：`X-Loomy-Request-Purpose: assistant.completion`/`pet.comment` 服务端强制路由到 spark-x2.6 且 0 积分；`assistant.asr-correct` 路由到 qwen3.8-flash 且 0 积分。长短任务实测 0 积分、21 分钟观测无延时扣分（`loomy-re/evidence/deepseek-free/free-purpose-delay-verify.md` 在工作区）。**deepseek-v4.1-flash 未被免费化**。spark 需带关闭思考字段才能拿到正文（插件已自动带上）。
 
 > **非官方项目**：与讯飞 / Loomy 官方无关，未经官方授权或认可。协议来自对 Loomy 桌面端 2.0.2 的**针对性协议逆向**（插件所需登录/模型/积分/签到/设备证据链路）+ 真实账号抓包/黑盒验证。
 
@@ -114,6 +116,7 @@ magpie plugin add .\magpie-loomy-desktop-free
 | free（虚拟） | `loomy-free` —— 0 积分全量 chat（purpose `assistant.completion` → spark-x2.6，自动关闭思考）；`loomy-free-qwen` —— 0 积分全量 chat（purpose `assistant.asr-correct` → qwen3.8-flash） |
 
 - 两个免费模型由插件加在真实目录之后（`withFreeModel`）；线上目录拉取失败时，兜底目录也包含它们。普通模型遇 402 / `POINTS_*` / 积分不足会自动回退：先走免费 purpose 全量 chat（spark-x2.6），失败再回退 legacy 免费补全（默认开；`LOOMY_DESKTOP_FREE_FALLBACK=0` 关闭）。
+- **2026-12-24 上游下线免费 purpose 后的行为**：用户显式选 `loomy-free` / `loomy-free-qwen` 且 purpose 通道返回 400（已下线/输入补全请用专用接口）时，插件默认返回 HTTP 400 `code=loomy_free_purpose_retired`（响应头 `x-loomy-free-retired: 1`），不再静默降级成 spark 的 legacy 短补全；只有设置 `LOOMY_DESKTOP_FREE_LEGACY_FALLBACK=1` 才回退 legacy（响应头 `x-loomy-free-fallback: legacy`、`x-loomy-free-model: loomy-free`）。普通模型的 402 配额回退链不变。
 - 免费额度限制（2026-12-22 实测）：免费 purpose 有**每日免费次数**（按账号独立，spark/qwen 的免费 purpose 共享；用尽后上游返回 429「今日免费次数已用完，请明天再试」，北京时间 0 点重置；实测主账号在本次约 741 次 qwen 免费成功 + 当日更早调用后耗尽，具体上限数值服务端未暴露、未精确测出）。另有**短时 90 次/60 秒/账号**限流（429「请求过于频繁，请稍后再试」，Retry-After 4–60s）。免费次数用尽后付费积分不能绕过；插件立即返回 400 `loomy_free_calls_exhausted`（不重试、不进入账号冷却、不影响同账号付费模型）。
 - 免费 purpose 实测（2026-12-22）：短问答与长任务（spark 3505 字 / 2379 tokens、qwen 2901 字正文 / 3365 tokens）均 `points_consumed=0`、余额不变、by-chat 无流水；21 分钟观测未见延时扣分。spark-x2.6 默认会把 max_tokens 花在 reasoning 上，插件自动附加 `enable_thinking:false`、`thinking:{type:"disabled"}`、`chat_template_kwargs:{enable_thinking:false}`、`reasoning:{effort:"off"}`、`reasoning_effort:"none"`。
 - legacy 免费补全（仅在 purpose 通道失败时兜底）：`continue` 每次约 15 completion_tokens、`points_consumed:0`，返回 `NO_SUGGESTION` 停止，分段续写默认 8 段（`LOOMY_FREE_MAX_SEGMENTS`，上限 256）。
@@ -217,6 +220,7 @@ magpie plugin add .\magpie-loomy-desktop-free
 | `LOOMY_SPOOF_LOGIN_KEY` | `login` | 登录前使用的身份槽（登录成功后采纳为账号身份） |
 | `LOOMY_SPOOF_APP_VERSION` / `_CHROMIUM_VERSION` / `_ELECTRON_VERSION` / `_PLATFORM` / `_LANG` | 2.0.2 默认 | 身份 UA/`X-Loomy-Client` 字段（保持默认以匹配 2.0.2 mark） |
 | `LOOMY_DESKTOP_FREE_FALLBACK` | `1` | 402 / `POINTS_*` / 积分不足自动回退：先免费 purpose 全量 chat（spark-x2.6），失败再 legacy 免费补全 |
+| `LOOMY_DESKTOP_FREE_LEGACY_FALLBACK` | `0` | `1` 时显式免费模型在 purpose 已下线后回退 legacy 免费补全（默认明确报错） |
 | `LOOMY_DESKTOP_FREE_ONLY` | `0` | `1` 时全部 chat 都走免费 purpose 全量 chat（spark-x2.6，0 积分，模型被改写为 spark） |
 | `LOOMY_FREE_MAX_SEGMENTS` | `8` | legacy 免费补全单次回答最多分段调用数（上限 256） |
 | `LOOMY_DESKTOP_AUTO_FARM` | `0` | `1` 时每日签到后自动收首登/onboarding/宠物奖励 |

@@ -1,6 +1,6 @@
 {
   "name": "@providers-aaaa/magpie-loomy-desktop-free",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "Loomy Agent 官方模型反代（免费模型版）：loomy-free（assistant.completion → spark-x2.6，0 积分全量 chat）、loomy-free-qwen（assistant.asr-correct → qwen3.8-flash，0 积分全量 chat）、legacy 免费补全兜底、设备/身份伪造、积分农场、设备证据 silent、native mark、Node sidecar、图片改图/视频取消、安装归因与提示词清洗",
   "author": "ki11a-Conton",
   "license": "MIT",

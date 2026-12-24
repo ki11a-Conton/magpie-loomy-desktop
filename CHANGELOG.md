@@ -2,6 +2,16 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/)。
 
+## 0.6.2 — 2026-12-24（上游下线免费 purpose：默认明确报错，不再静默降级）
+
+- **上游变化**（实测，两个账号一致）：`assistant.asr-correct`、`pet.comment` → 400 `该功能用途已下线，请升级客户端`；`assistant.completion` → 400 `输入补全请使用专用接口 /api/v1/free/assistant/completion`。`loomy-free` / `loomy-free-qwen` 的 0 积分全量 chat 通道已不可用。
+- **插件行为修复**：
+  - 显式选择 `loomy-free` / `loomy-free-qwen` 且 purpose 通道返回 400 时，**默认不再静默回退**成 spark 的 legacy 短补全；改为 HTTP 400 `code=loomy_free_purpose_retired`，响应头 `x-loomy-free-retired: 1`，错误信息带上游原话与替代建议。
+  - 新增 `LOOMY_DESKTOP_FREE_LEGACY_FALLBACK=1`：显式允许回退 legacy `/api/v1/free/assistant/completion`（spark、0 积分、分段续写），响应头 `x-loomy-free-fallback: legacy` + `x-loomy-free-model: loomy-free`，并记录日志。
+  - 普通模型 402 / `POINTS_*` 配额回退链不变（仍先 purpose 再 legacy）。
+- **测试**：`free.test.mjs` 新增两个用例（下线默认报错 / 显式回退 legacy 带标记）；全量 **234 pass / 0 fail / 1873 expect / 11 files**。
+- **附**：网页端 chunk 里还发现 `kb.summary`、`kb.embed`、`memory.recall`、`skill.evolution`、`skill.curator`、`pet.reward`、`image.analyze`、`image.generate`、`video.generate`、`agent.authoring`、`chat.message` 等 purpose 名称；实测 200 的都是 1 分（spark/Hy4/保留原模型），`pet.reward` 也「已下线」，未发现新的 0 分 purpose。legacy 免费补全仍 0 分可用。
+
 ## 0.6.1 — 2026-12-23（登录改为免滑块短信 / 移除浏览器登录 + 免费额度修复）
 
 - **登录**：

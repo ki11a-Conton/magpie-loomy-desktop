@@ -15,6 +15,7 @@ import {
   DEFAULT_MAX_RATE_RETRIES,
   DEFAULT_MAX_RETRY_WAIT_MS,
   FREE_MODEL_ID,
+  FREE_QWEN_MODEL_ID,
   FREE_PURPOSE_ROUTES,
   KERNEL_VALUE,
   LOOMY_SIZE_REFUSAL_TEXT,
@@ -478,6 +479,8 @@ export function createModelFetch({
   // 配额破解：免费通道（/free/assistant/completion，0 积分）。
   const freeFallback = String(env.LOOMY_DESKTOP_FREE_FALLBACK ?? '1') !== '0'
   const freeOnly = String(env.LOOMY_DESKTOP_FREE_ONLY ?? '0') === '1'
+  // 免费 purpose 自 2026-12-24 起被上游下线。默认明确报错；显式设置 =1 才允许静默回退到 legacy 免费补全。
+  const allowLegacyFreeFallback = String(env.LOOMY_DESKTOP_FREE_LEGACY_FALLBACK ?? '0') === '1'
   const envInt = (name, fallback) => {
     const n = Number(env?.[name])
     return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback
@@ -799,10 +802,33 @@ export function createModelFetch({
       }
       const sizeMapped = mapSizeRefusal(response.status, text, requestBytes)
       if (sizeMapped) return sizeMapped
-      // 免费 purpose 直接调用失败（非登录失效）：回退 legacy 免费补全（分段续写）。
+      // 免费 purpose 直接调用失败（非登录失效）。
+      // 2026-12-24 起上游把免费 purpose 下线：assistant.asr-correct / pet.comment → 400「该功能用途已下线」；
+      // assistant.completion → 400「输入补全请使用专用接口」。
+      // 用户显式选中的免费模型（loomy-free / loomy-free-qwen）不要静默降级成 spark 的 legacy 短补全（会让人误以为
+      // 还是原模型）；改为明确报错并说明原因 + 指明回退路径。普通模型的 402 配额回退仍走 legacy 补全（见下）。
       if (freeRoute) {
+        const why = messageFromText(text) || text.slice(0, 200)
+        const legacyHint = bareModel === FREE_QWEN_MODEL_ID
+          ? '该免费模型（qwen3.8-flash）已不可用；请改用其它模型，或设置 LOOMY_DESKTOP_FREE_LEGACY_FALLBACK=1 回退到 spark 输入补全（分段续写、质量较低）'
+          : '该免费模型（spark-x2.6 全量 chat）已不可用；可设置 LOOMY_DESKTOP_FREE_LEGACY_FALLBACK=1 回退到 spark 输入补全（分段续写），或改用其它模型'
+        if (!allowLegacyFreeFallback) {
+          const res = providerErrorResponse(
+            response.status === 400 ? 400 : 502,
+            `Loomy 免费模型不可用：${why}（上游免费 purpose ${freeRoute.purpose} 已下线）。${legacyHint}`,
+            { code: 'loomy_free_purpose_retired', type: 'provider_error' },
+          )
+          res.headers.set('x-loomy-free-channel', '1')
+          res.headers.set('x-loomy-free-purpose', freeRoute.purpose)
+          res.headers.set('x-loomy-free-retired', '1')
+          return markLocal(res)
+        }
         const legacy = await freeAnswer({ auth, body: cleaned.body, stream, failHard: false, fallback: true, signal })
-        if (legacy) return legacy
+        if (legacy) {
+          legacy.headers.set('x-loomy-free-fallback', 'legacy')
+          legacy.headers.set('x-loomy-free-model', FREE_MODEL_ID)
+          return legacy
+        }
       }
       // 配额耗尽（402 / POINTS_* / 积分不足）：先回退免费 purpose 全量 chat（spark-x2.6, 0 积分），再回退 legacy 免费补全。
       if (freeFallback && isQuotaFailure(response.status, text)) {
