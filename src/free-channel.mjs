@@ -1,13 +1,3 @@
-// 免费通道（配额绕过）：模型网关 /api/v1/free/assistant/completion 封装。
-//
-// 实测（2026-12-22，真实账号，spark-x2.6）：
-//   - POST /api/v1/free/assistant/completion，Authorization: Bearer <model session>，body 严格 {mode, draft?, context}
-//   - continue：draft 单行（≥4 字符、不以空白结尾、≤2000 字符）+ context（1..4 条 {role:user|assistant, text}，每条≤2000、总≤4000）
-//   - predict：context 以 assistant 结尾；同样 0 积分
-//   - 每次 completion_tokens 硬顶 15；usage.points_consumed = 0，余额不变（不扣每日/永久积分）
-//   - 模型偶尔返回 "NO_SUGGESTION"（表示不续写），必须丢弃并停止
-// 算法：把问题塞进 draft（问：... 答：）并放进 context；之后每次把累计答案（单行、尾部≤2000）当 draft 继续续写，
-// 直到 maxSegments、空内容、NO_SUGGESTION 或重复片段。总成本恒为 0 积分。
 import { FREE_DEFAULT_SEGMENTS, FREE_MAX_SEGMENTS, FREE_MODEL_ID, FREE_MODEL_NAME } from './constants.mjs'
 import { nodeFetchHeaders } from './desktop-headers.mjs'
 import { randomUuid } from './util.mjs'
@@ -15,7 +5,6 @@ import { randomUuid } from './util.mjs'
 const NO_SUGGESTION_RE = /^\s*NO_SUGGESTION\b/i
 const FREE_PATH = '/free/assistant/completion'
 
-/** 从 OpenAI chat messages 提取 {q, context}：context 只留 user/assistant，最近 4 条、总长≤4000。 */
 export function freeMessagesOf(messages) {
   const textOf = (content) => {
     if (typeof content === 'string') return content
@@ -53,14 +42,12 @@ function firstDraft(q) {
   return draft.slice(0, 2000)
 }
 
-/** 累计答案 → 下一次 continue 的 draft（单行、尾部≤2000、长度≥4、不以空白结尾）。 */
 export function nextFreeDraft(acc) {
   const tail = oneLine(acc).slice(-1900)
   if (tail.length >= 4) return tail
   return oneLine(`回答：${tail}`).slice(0, 2000)
 }
 
-/** 是否属于「配额/积分耗尽」类错误（应回退免费通道）。 */
 export function isQuotaFailure(status, text) {
   if (Number(status) === 402) return true
   const raw = String(text ?? '')
@@ -74,27 +61,10 @@ function segmentIsJunk(seg, acc, previous) {
   if (!trimmed) return true
   if (NO_SUGGESTION_RE.test(trimmed)) return true
   if (previous && trimmed === previous) return true
-  // 模型有时会重复累计内容开头/结尾：避免整段重复
   if (acc && (acc.trimEnd().endsWith(trimmed) || trimmed.startsWith(acc.trim()))) return true
   return false
 }
 
-/**
- * 免费补全分段续写（0 积分）。
- * @param {object} opts
- * @param {string} opts.session model session（Bearer）
- * @param {Array} opts.messages OpenAI chat messages
- * @param {typeof fetch} [opts.fetchImpl]
- * @param {string} [opts.baseUrl] 默认 https://loomyad.xunfei.cn/api/v1
- * @param {string} [opts.deviceId] X-Loomy-Device-ID
- * @param {string} [opts.clientHeader] X-Loomy-Client
- * @param {() => number} [opts.now]
- * @param {number} [opts.maxSegments] 默认 8（env LOOMY_FREE_MAX_SEGMENTS）
- * @param {AbortSignal} [opts.signal]
- * @param {number} [opts.timeoutMs] 单次调用超时（默认 15000ms）
- * @param {object} [opts.env]
- * @returns {Promise<{content:string, segments:string[], calls:number, usage:object, ...}>}
- */
 export async function freeChat({
   session = '',
   messages = [],
@@ -148,7 +118,6 @@ export async function freeChat({
       })
     } catch (error) {
       const usage = freeUsage(promptTokens, completionTokens, totalTokens)
-      // 已经拿到部分内容时，不因后续分段超时/失败把整条回答丢掉：返回 partial 内容。
       if (acc) return { content: acc, segments, calls, usage, partial: true, stopReason: 'error', model: FREE_MODEL_ID, created: Math.floor(now() / 1000), warning: `免费通道后续分段失败：${String(error?.message ?? error)}` }
       return { error: { status: 502, message: `免费通道请求失败：${String(error?.message ?? error)}` }, content: '', segments, calls, usage }
     }
@@ -169,7 +138,6 @@ export async function freeChat({
       totalTokens += Number(usage.total_tokens) || 0
     }
     if (typeof seg !== 'string') {
-      // 空 choices 或非预期响应：停止（不报错，保留已拿到内容）
       if (!acc) return { error: { status: 502, message: '免费通道没有返回续写内容' }, content: '', segments, calls, usage: freeUsage(promptTokens, completionTokens, totalTokens) }
       break
     }
@@ -181,8 +149,6 @@ export async function freeChat({
       break
     }
     segments.push(clean)
-    // 片段边界：下一段以拉丁字母/数字开头，且上一段以拉丁字母/数字或英文标点结尾时补一个空格
-    //（防止 "walk"+"in"、"today."+"and"、"264"+"143" 粘连；中文片段不补）。
     const needSpace = acc !== '' && /^[A-Za-z0-9]/.test(clean) && /[A-Za-z0-9.,!?;:)\]]$/.test(acc)
     const digitJoin = needSpace ? ' ' : ''
     acc += digitJoin + clean
@@ -202,7 +168,6 @@ function freeUsage(promptTokens = 0, completionTokens = 0, totalTokens = 0) {
   }
 }
 
-/** 构造 OpenAI chat completion（JSON 或 SSE）响应；usage.credit=0。 */
 export function freeChatResponse({ content = '', usage = freeUsage(), stream = false, model = FREE_MODEL_ID, created = Math.floor(Date.now() / 1000), fallback = false } = {}) {
   const id = `chatcmpl-free-${randomUuid()}`
   const headers = { 'cache-control': 'no-store', 'x-loomy-free-channel': '1', ...(fallback ? { 'x-loomy-free-fallback': '1' } : {}) }

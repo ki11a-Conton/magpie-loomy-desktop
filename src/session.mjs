@@ -1,4 +1,3 @@
-// 账号会话管理：模型 session 续期、写回 magpie 账号库、Cookie 失效语义。
 import { MODEL_BASE, PROVIDER_ID, WORKSPACE_BASE } from './constants.mjs'
 import { LoomyApiError } from './errors.mjs'
 import { clipText } from './util.mjs'
@@ -22,7 +21,6 @@ export class SessionManager {
     this.latestByAccess = new Map()
   }
 
-  /** loader 拿到的 getAuth 可能还是旧快照；用最近一次续期结果替换。 */
   adoptLatest(auth) {
     if (!auth) return auth
     const latest = auth.access ? this.latestByAccess.get(auth.access) : undefined
@@ -37,7 +35,6 @@ export class SessionManager {
     return expires - marginMs <= Date.now()
   }
 
-  /** 用 Cookie 换新的 model-session（同一时间同一账号只跑一次）。 */
   async renewModelSession(auth, { signal } = {}) {
     const cookie = authCookie(auth)
     if (!cookie) throw signedOutError('Loomy 登录态缺少 loomy_web_session，请重新登录')
@@ -85,7 +82,6 @@ export class SessionManager {
     return task
   }
 
-  /** 写回 magpie 当前账号（client.auth.set 只作用于当前账号上下文）。 */
   async save(auth) {
     if (!this.client || typeof this.client.auth?.set !== 'function') return false
     try {
@@ -99,7 +95,6 @@ export class SessionManager {
     }
   }
 
-  /** 请求前确保拿到可用的模型会话；过期则用 Cookie 续期并写回。 */
   async ensureModelSession(auth, { signal, force = false } = {}) {
     if (!auth || (!auth.access && !authCookie(auth))) throw signedOutError('请先登录 Loomy Agent')
     const current = this.adoptLatest(auth)

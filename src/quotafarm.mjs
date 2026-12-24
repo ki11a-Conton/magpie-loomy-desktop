@@ -1,25 +1,4 @@
-// Loomy 2.0.2 配额（积分）农场 / 免费补全 / 配额耗尽回退。
-//
-// 本模块只做「协议级」的奖励领取、免费补全通道、配额耗尽检测与账号切换编排：
-//   - 不伪造余额、不修改本地积分显示（余额在服务端，客户端只展示）；
-//   - 零外部依赖（不 import 任何 node/npm 模块），所有 I/O 由调用方注入 fetch/auth/headers；
-//   - 不主动联网；测试全部用 mock fetch。
-//
-// 端点/约束来自 Loomy Desktop 2.0.2 逆向（loomy-re/app/electron/chunk-MYPSKMC3.js、
-// chunk-2ADW5JLJ.js）与 2026-12-22 真实账号实测，详见 docs/SPOOF-QUOTA.md：
-//   - 奖励 POST（fU，附设备证据头）：points/first-login、points/daily-check-in、
-//     points/activation、points/redemption-codes/redeem、onboarding/tasks/complete、pet-work/rewards；
-//   - 免费补全（gU，POST 可附证据头）：POST {modelBase}/free/assistant/completion，
-//     body 严格 {mode, draft?, context}，continue 需单行 draft(>=4 字符、非空白结尾) + context，
-//     每次硬顶约 15 completion tokens、points_consumed=0，可分段续写拼接；
-//   - 奖励安全验证：409 FREE_REWARD_VERIFICATION_REQUIRED + verificationId/captchaId/expiresAt，
-//     Geetest v4 材料 -> POST points/reward-verification/verify -> 带 X-Loomy-Reward-Verification 重放；
-//   - 配额耗尽：HTTP 402、POINTS_PERSONAL / POINTS_TEAM / POINTS_DAILY / QUOTA_EXHAUSTED、
-//     「积分余额不足 / 团队积分余额不足 / 今日团队个人额度已用完」以及本地余额为 0。
 
-// ─────────────────────────────────────────────────────────────────────────────
-// 常量
-// ─────────────────────────────────────────────────────────────────────────────
 
 export const DEFAULT_WORKSPACE_BASE = 'https://loomy.xunfei.cn'
 export const DEFAULT_MODEL_BASE = 'https://loomyad.xunfei.cn/api/v1'
@@ -34,10 +13,8 @@ export const ONBOARDING_KEYS = Object.freeze([
   'install_skill',
   'configure_remote',
 ])
-// 客户端 claimVerifiedTask 只对这三个 key 在 200047（任务尚未完成）时等待 3s 重试一次。
 export const VERIFIED_ONBOARDING_KEYS = Object.freeze(['first_message', 'pick_skill', 'generate_ppt'])
 
-// 桌面端 createWorkspaceFetch（GT）只会给这些 POST 路径附设备证据头。
 export const REWARD_EVIDENCE_PATHS = Object.freeze([
   /^points\/(?:first-login|daily-check-in|activation|redemption-codes\/redeem)$/,
   /^onboarding\/tasks\/complete$/,
@@ -79,9 +56,6 @@ const REWARD_ERROR_CODES = Object.freeze({
 
 const DEFAULT_TIMEOUT_MS = 30_000
 
-// ─────────────────────────────────────────────────────────────────────────────
-// 基础工具（零依赖）
-// ─────────────────────────────────────────────────────────────────────────────
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -197,9 +171,6 @@ function jsonSafe(value, depth = 0) {
   return undefined
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// 错误类型与错误归一化
-// ─────────────────────────────────────────────────────────────────────────────
 
 export class QuotaFarmError extends Error {
   constructor(message, { status = 0, code = '', payload, challenge = null, retryAfterMs = null, authExpired = false, quota = null, cause, kind = '' } = {}) {
@@ -285,17 +256,12 @@ function mapRewardError(error, extra = {}) {
   return { ...failure, ...extra }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// 时间：北京时间（Asia/Shanghai）与每日重置点
-// ─────────────────────────────────────────────────────────────────────────────
 
-/** Asia/Shanghai 的 YYYY-MM-DD（桌面端 businessDateNow 同款）。 */
 export function beijingDateString(date = new Date()) {
   const d = date instanceof Date ? date : new Date(date)
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(d)
 }
 
-/** 下一个北京时间 0 点（UTC 16:00）的毫秒时间戳；正好 0 点时返回 24h 后的 0 点。 */
 export function nextBeijingMidnightMs(now = Date.now()) {
   const ms = Number(now)
   const bj = new Date(ms + 8 * 3600_000)
@@ -312,9 +278,6 @@ export function isBeijingDateString(value) {
   return Number.isFinite(t) && new Date(t).toISOString().slice(0, 10) === value
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// 配额耗尽检测（HTTP 402 / POINTS_* / 文本 / 本地余额）
-// ─────────────────────────────────────────────────────────────────────────────
 
 const QUOTA_CODE_KIND = Object.freeze({
   POINTS_PERSONAL: 'personal',
@@ -365,7 +328,7 @@ function quoteUnwrap(input) {
         try {
           visit(JSON.parse(s), depth + 1)
           return
-        } catch { /* 当普通文本处理 */ }
+        } catch { }
       }
       messages.push(s)
       if (s.length > 300) bodyText += ` ${s.slice(0, 2000)}`
@@ -404,7 +367,7 @@ function quoteUnwrap(input) {
           const parsed = parseRetryAfterMs(String(ra))
           if (parsed !== null) retryAfterMs = parsed
         }
-      } catch { /* ignore */ }
+      } catch { }
     }
   }
 
@@ -418,10 +381,6 @@ function quoteUnwrap(input) {
   return { payload, status, codes, messages, bodyText, headers, retryAfterMs, raw }
 }
 
-/**
- * 判断错误/响应是否属于配额耗尽（402 / POINTS_* / 文本 / 余额）。
- * 返回归一化信息：{exhausted, code, kind, httpStatus, message, retryAfterMs, resetAt, suggestedActions}。
- */
 export function classifyQuotaExhaustion(input, { now = Date.now() } = {}) {
   const scan = quoteUnwrap(input)
   const status = scan.status || 0
@@ -467,7 +426,6 @@ export function classifyQuotaExhaustion(input, { now = Date.now() } = {}) {
   }
 }
 
-/** 读取 Response（只读 clone）并判断是否为配额耗尽；仅检查 402 与 >=400 的非流式响应。 */
 export async function classifyQuotaResponse(response, { now = Date.now() } = {}) {
   if (!response || typeof response !== 'object' || !Number.isFinite(Number(response.status))) {
     return { exhausted: false, code: '', kind: '', httpStatus: 0, message: '', retryAfterMs: null, resetAt: null, suggestedActions: [] }
@@ -480,14 +438,14 @@ export async function classifyQuotaResponse(response, { now = Date.now() } = {})
   try {
     const clone = typeof response.clone === 'function' ? response.clone() : null
     if (clone) text = await clone.text()
-  } catch { /* 读取失败时仍按状态判断 */ }
+  } catch { }
   let payload
   try { payload = text ? JSON.parse(text) : undefined } catch { payload = undefined }
   let retryAfterMs = null
   try {
     const ra = response.headers?.get?.('retry-after')
     if (ra) retryAfterMs = parseRetryAfterMs(ra)
-  } catch { /* ignore */ }
+  } catch { }
   return classifyQuotaExhaustion({
     status,
     ...(payload !== undefined ? { payload } : {}),
@@ -497,7 +455,6 @@ export async function classifyQuotaResponse(response, { now = Date.now() } = {})
   }, { now })
 }
 
-/** 本地余额判定：daily 与 permanent 都为 0（或唯一可知的总额为 0）时视为耗尽。 */
 export function isBalanceExhausted(summary, { dailyFloor = 0, permanentFloor = 0 } = {}) {
   if (!isPlainObject(summary)) return false
   const daily = nonNegNumber(summary.daily)
@@ -554,17 +511,6 @@ async function detectQuotaInCallResult(value, { now = Date.now() } = {}) {
   return null
 }
 
-/**
- * 付费模型调用 → 配额耗尽时切号重试 → 仍耗尽则回退免费补全通道。
- * @param {object} options
- * @param {(ctx:{attempt:number,switched:boolean})=>Promise<any>} options.call 实际付费调用；
- *        返回 Response 或普通值；抛出带 402/POINTS_* 的错误也可被识别。
- * @param {(info:object, ctx:object)=>Promise<any>|any} [options.fallback] 免费回退（通常是 freeChat）。
- * @param {(info:object, ctx:object)=>any} [options.onQuotaExhausted] 耗尽通知回调。
- * @param {(info:object, ctx:object)=>any} [options.switchAccount] 切号 hook；返回 auth/true/{ok:true} 视为成功。
- * @param {number} [options.maxAccountSwitches=1]
- * @returns {Promise<{ok:boolean, via:'paid'|'free'|null, value:any, info:object|null, switches:number, attempts:object[]}>}
- */
 export async function runWithQuotaFallback({
   call,
   fallback = null,
@@ -633,9 +579,6 @@ export async function runWithQuotaFallback({
   return { ok: false, via: null, value: lastValue, info, switches, attempts }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// HTTP 头与工作区请求构造
-// ─────────────────────────────────────────────────────────────────────────────
 
 export function normalizeCookie(cookie) {
   const raw = String(cookie ?? '').trim().replace(/^cookie:\s*/i, '')
@@ -731,11 +674,6 @@ export function isRewardEvidencePath(path) {
   return REWARD_EVIDENCE_PATHS.some((re) => re.test(rel))
 }
 
-/**
- * 构造工作区请求（纯函数，便于单测与 Lead 复用）。
- * 头对齐桌面端 createWorkspaceFetch：Accept + X-Loomy-Client + Cookie + Content-Type +
- * 非 GET/HEAD 的 Origin；奖励 POST（fU）额外附设备证据头与可选 X-Loomy-Reward-Verification。
- */
 export function buildWorkspaceRequest({
   auth = null,
   path,
@@ -775,7 +713,6 @@ export function buildWorkspaceRequest({
   }
 }
 
-/** 解析工作区统一信封 {success, data, code?, error?}；失败抛 QuotaFarmError（含 challenge/quota/authExpired）。 */
 export function parseWorkspaceResponse(payload, status = 200) {
   const httpStatus = Number.isFinite(Number(status)) ? Number(status) : 0
   if (!isPlainObject(payload)) {
@@ -807,9 +744,6 @@ function makeApiError(message, { status = 0, code = '', payload } = {}) {
   })
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// 响应归一化
-// ─────────────────────────────────────────────────────────────────────────────
 
 export function normalizeDailyCheckIn(raw) {
   if (!isPlainObject(raw)) return null
@@ -846,17 +780,10 @@ export function normalizeOnboardingTasks(data) {
   }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// 奖励验证（FREE_REWARD_VERIFICATION_REQUIRED / Geetest 材料）
-// ─────────────────────────────────────────────────────────────────────────────
 
 const VERIFICATION_ID_RE = /^[A-Za-z0-9_.:-]{8,256}$/
 const CAPTCHA_ID_RE = /^[A-Za-z0-9_-]{1,128}$/
 
-/**
- * 从任意错误/响应对象中提取奖励验证挑战：
- * 支持顶层、data、payload、rewardProtection.rewardVerification、rewardVerification。
- */
 export function normalizeRewardChallenge(source) {
   if (!isPlainObject(source)) return null
   const candidates = [
@@ -900,7 +827,6 @@ export function isUsableRewardChallenge(challenge) {
     && challenge.expiresAt !== null && Number.isSafeInteger(challenge.expiresAt) && challenge.expiresAt > 0
 }
 
-/** 接受 Geetest 结果（snake_case 或 camelCase），归一成 verify 端点 body 的四个字段。 */
 export function normalizeVerificationMaterials(input) {
   if (!isPlainObject(input)) return null
   const pick = (...keys) => {
@@ -919,9 +845,6 @@ export function normalizeVerificationMaterials(input) {
   return { lot_number, captcha_output, pass_token, gen_time }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// 免费补全通道（/api/v1/free/assistant/completion）
-// ─────────────────────────────────────────────────────────────────────────────
 
 function textOfMessage(message) {
   if (!isPlainObject(message)) return ''
@@ -940,10 +863,6 @@ function textOfMessage(message) {
   return ''
 }
 
-/**
- * 把任意对话消息裁成免费补全允许的 context：
- * 只保留 user/assistant 文本；每条 ≤2000 字符；最多 4 条；总长 ≤4000 字符（从最新消息向前保留）。
- */
 export function fitFreeContext(messages, { maxMessages = FREE_COMPLETION_CONSTRAINTS.maxMessages, maxText = FREE_COMPLETION_CONSTRAINTS.maxTextChars, maxTotal = FREE_COMPLETION_CONSTRAINTS.maxTotalChars } = {}) {
   const source = Array.isArray(messages) ? messages : []
   const out = []
@@ -965,7 +884,6 @@ export function fitFreeContext(messages, { maxMessages = FREE_COMPLETION_CONSTRA
   return fitted.map((m) => ({ role: m.role, text: m.text }))
 }
 
-/** 清洗续写前缀（draft）：单行、无换行/制表/连续空白、≤maxLength 字符、不以空白结尾。 */
 export function sanitizeFreeDraft(input, { maxLength = FREE_COMPLETION_CONSTRAINTS.maxDraftChars, from = 'head' } = {}) {
   let text = String(input ?? '')
     .replace(/\r\n?/g, ' ')
@@ -979,10 +897,6 @@ export function sanitizeFreeDraft(input, { maxLength = FREE_COMPLETION_CONSTRAIN
   return text.trimEnd()
 }
 
-/**
- * 由上下文推导首段 draft（与实测 pattern 一致）：
- * 最后一条 user 文本 + 「。」（若没有句末标点）+「答：」。
- */
 export function deriveFreeDraftFromMessages(messages, { suffix = '答：', maxLength = FREE_COMPLETION_CONSTRAINTS.maxDraftChars } = {}) {
   const list = Array.isArray(messages) ? messages : []
   let lastUser = ''
@@ -1008,14 +922,6 @@ export function deriveFreeDraftFromMessages(messages, { suffix = '答：', maxLe
   return charLength(sanitized) >= FREE_COMPLETION_CONSTRAINTS.minDraftChars ? sanitized : DEFAULT_FREE_CHAT_DRAFT
 }
 
-/**
- * 严格构造免费补全 body：只有 {mode, draft?, context} 三个键。
- * 规则（客户端 InputCompletionService + Lead 真机实测）：
- *  - mode ∈ {continue, predict}；
- *  - context：1-4 条 {role: user|assistant, text}，text 非空且 ≤2000 字符，总长 ≤4000，不能有 system/多余字段；
- *  - continue：至少 1 条 user；draft 单行、≥4 字符、≤2000 字符、不以空白结尾；
- *  - predict：不带 draft，context 以 assistant 结尾。
- */
 export function buildFreeCompletionBody({ mode = 'continue', draft, context } = {}) {
   if (!FREE_COMPLETION_CONSTRAINTS.modes.includes(mode)) {
     throw new FreeCompletionValidationError('mode 只能为 continue 或 predict', { field: 'mode' })
@@ -1067,11 +973,6 @@ export function buildFreeCompletionBody({ mode = 'continue', draft, context } = 
   return { mode, context: normalized }
 }
 
-/**
- * 构造免费补全请求（纯函数）：POST {modelBase}/free/assistant/completion。
- * 头：Content-Type、Authorization: Bearer <model session>、TurnId、X-Loomy-Device-ID、X-Loomy-Client，
- * 可选设备证据头（X-Loomy-Device-Token / X-Loomy-Risk-Authorized）；无 X-Loomy-Request-Purpose。
- */
 export function buildFreeCompletionRequest({
   body,
   mode = 'continue',
@@ -1151,7 +1052,6 @@ function parseFreeCompletionPayload(text, status) {
     error.retryableFree = true
     throw error
   }
-  // 业务错误可能 HTTP 200 + 旧信封 {code, desc}
   const code = typeof payload.code === 'string' ? payload.code : ''
   if (code && code !== '000000' && !Array.isArray(payload.choices)) {
     const message = (typeof payload.desc === 'string' && payload.desc)
@@ -1177,10 +1077,6 @@ function parseFreeCompletionPayload(text, status) {
   return { content, usage, pointsConsumed, model, raw: payload }
 }
 
-/**
- * 发送一次免费补全（内部/高级用法）：校验 body、发请求、解析 choices[0].message.content。
- * 失败抛 QuotaFarmError（402/POINTS_* 会带 .quota；401 带 .authExpired）。
- */
 export async function sendFreeCompletion({
   fetchImpl = globalThis.fetch,
   auth = null,
@@ -1292,7 +1188,6 @@ function prepareFreeInput(options = {}) {
   if (!rawMessages.length) throw new FreeCompletionValidationError('需要 messages（context）', { field: 'messages' })
   let context
   if (Array.isArray(options.context)) {
-    // 显式传 context 时按严格规则（不自动裁剪）构造，错误由 buildFreeCompletionBody 抛出
     context = options.context
   } else {
     context = fitFreeContext(rawMessages)
@@ -1319,11 +1214,6 @@ function prepareFreeInput(options = {}) {
   return { mode, body, draft: mode === 'continue' ? draft : undefined, context: body.context }
 }
 
-/**
- * 单次免费补全（结构化返回，不抛业务异常）：
- * 成功 {ok:true, content, text, usage, pointsConsumed, charged, model, raw, mode, draft, context}；
- * 失败 {ok:false, kind, code, status, message, quota?, retryAfterMs?}。
- */
 export async function freeCompletion(options = {}) {
   try {
     const prepared = prepareFreeInput(options)
@@ -1368,7 +1258,6 @@ export async function freeCompletion(options = {}) {
   }
 }
 
-/** 清理模型续写文本（chat 模式）：去标签/NO_SUGGESTION/成对引号/回显 draft，保留换行。 */
 export function cleanFreeContinuation(raw, draft = '') {
   let text = String(raw ?? '').replace(/<\/?(?:已回答|已输入|回答|续写)\s*>/gi, '')
   if (/^\s*NO_SUGGESTION\b/i.test(text)) return ''
@@ -1384,7 +1273,6 @@ export function cleanFreeContinuation(raw, draft = '') {
   return text.replace(/^\n+/, '')
 }
 
-/** 客户端 InputCompletionService 同款清洗/截断（continue ≤15 字符，predict ≤40 字符，只留首行）。 */
 export function clientCleanCompletion(raw, draft = '', mode = 'continue') {
   const markerless = String(raw ?? '').replace(/<\/?(?:已回答|已输入|回答|续写)\s*>/gi, '').trimEnd()
   if (/^\s*NO_SUGGESTION\b/i.test(markerless)) return ''
@@ -1403,26 +1291,6 @@ export function clientCleanCompletion(raw, draft = '', mode = 'continue') {
   return text
 }
 
-/**
- * 免费补全分段续写（核心免费通道）。
- *
- * 做法（已由 Lead 真机实测）：首段 draft 用「用户问题。答：」，之后每段 draft 用已累计文本的尾部
- * （单行、≤2000 字符、去掉换行/尾部空白），context 保持不变，每次调用最多约 15 completion tokens、
- * points_consumed=0，逐段拼接成更长输出。
- *
- * 去重/防重复：空片、与上一片相同、已累计文本以该片结尾 → 停止；可选 stopSequences / stopWhen / maxChars。
- * 失败会抛出带 .partialText/.pieces/.calls 的 QuotaFarmError 或 FreeCompletionValidationError。
- *
- * @param {object} options
- * @param {Array<{role:string,text?:string,content?:any}>} options.messages 上下文（自动裁剪到 4 条/总 4000 字符）
- * @param {number} [options.maxSegments=8] 最多续写段数（1-64）
- * @param {string} [options.draft] 首段前缀；缺省由最后一条 user 文本推导「…。答：」
- * @param {number} [options.maxChars=2000] 累计文本上限
- * @param {string} [options.mode='continue'] continue（分段）或 predict（单次）
- * @param {object|string} [options.auth] 认证对象（access/session + modelBaseUrl/deviceId）或裸 token
- * @param {(auth?:any)=>Promise<any>|any} [options.getAuth] 未传 auth 时每段重新取（便于续期/切号）
- * @param {typeof fetch} [options.fetchImpl]
- */
 export async function freeChat(options = {}) {
   if (!isPlainObject(options)) throw new FreeCompletionValidationError('freeChat 需要参数对象')
   const mode = options.mode === undefined ? 'continue' : options.mode
@@ -1464,7 +1332,6 @@ export async function freeChat(options = {}) {
       ? (options.draft !== undefined && options.draft !== null && options.draft !== '' ? sanitizeFreeDraft(options.draft) : deriveFreeDraftFromMessages(context))
       : undefined
   }
-  // 首段就按严格规则校验（continue 的 draft 至少 4 字符；predict 不能带 draft）
   buildFreeCompletionBody({ mode, draft, context })
 
   const pieces = []
@@ -1597,7 +1464,7 @@ export async function freeChat(options = {}) {
         error.pieces = pieces.slice()
         error.calls = calls
         error.stopReason = 'error'
-      } catch { /* 只读宿主可能不允许挂属性 */ }
+      } catch { }
     }
     throw error
   }
@@ -1621,9 +1488,6 @@ export async function freeChat(options = {}) {
   }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// 状态（可 JSON 持久化）
-// ─────────────────────────────────────────────────────────────────────────────
 
 export function createQuotaFarmState() {
   return {
@@ -1675,23 +1539,7 @@ function ensureAccountState(state, accountKey) {
   return acc
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// QuotaFarm
-// ─────────────────────────────────────────────────────────────────────────────
 
-/**
- * 创建配额农场。调用方注入：
- *  - fetchImpl            fetch 实现（默认 globalThis.fetch）
- *  - getAuth()            () => auth | Promise<auth>（含 cookie/refresh、access、userId、deviceId、modelBaseUrl…）
- *  - workspaceBase/modelBase/clientHeader  可选覆盖
- *  - headersForGrant(auth, {timeoutMs, signal})  奖励路径设备证据头（可触发 silent 采集；返回 X-Loomy-Device-Token 等）
- *  - evidenceHeaders(auth)  仅缓存证据头（用于免费补全，不触发采集）
- *  - solveVerification(challenge, {signal, attempt})  Geetest 验证回调：返回 {lot_number,captcha_output,pass_token,gen_time} 或 null（取消）
- *  - switchAccount(info, ctx)  账号/身份切换 hook；返回新 auth / true / {ok:true}
- *  - onQuotaExhausted(info, ctx)  配额耗尽通知
- *  - state               可持久化的状态对象（createQuotaFarmState()）
- *  - now/sleep/timeoutMs/grantTimeoutMs/maxVerifyAttempts 可选
- */
 export function createQuotaFarm(deps = {}) {
   const fetchImpl = deps.fetchImpl || globalThis.fetch
   if (typeof fetchImpl !== 'function') throw new TypeError('createQuotaFarm 需要 fetchImpl')
@@ -1743,7 +1591,7 @@ export function createQuotaFarm(deps = {}) {
       if (typeof deps.evidenceHeaders === 'function') return pickEvidenceHeaders(await deps.evidenceHeaders(auth))
       if (isPlainObject(deps.evidenceHeaders)) return pickEvidenceHeaders(deps.evidenceHeaders)
       if (typeof deps.headersFor === 'function') return pickEvidenceHeaders(await deps.headersFor(auth))
-    } catch { /* 证据头可选 */ }
+    } catch { }
     return {}
   }
 
@@ -1814,14 +1662,6 @@ export function createQuotaFarm(deps = {}) {
     }
   }
 
-  /**
-   * 奖励调用通用流程：执行 perform(verificationId)；
-   * 成功响应里可检测到验证挑战（detectChallenge，用于 first-login 的 rewardProtection.rewardVerification），
-   * 或抛 FREE_REWARD_VERIFICATION_REQUIRED（带 challenge）。
-   *  - 未注入 solveVerification：返回 {ok:false, kind:'needs-verification', challenge, resume(materials)}；
-   *  - 注入了 solveVerification：取材料 → POST reward-verification/verify → 带 X-Loomy-Reward-Verification 重放；
-   *    验证 INVALID 可重试 maxVerifyAttempts 次；取消返回 kind:'cancelled'。
-   */
   async function executeWithRewardVerification({ auth, perform, detectChallenge = null, signal, path = 'reward' }) {
     const challengeResult = async (rawChallenge, originalError) => {
       const challenge = normalizeRewardChallenge(rawChallenge)
@@ -1856,7 +1696,6 @@ export function createQuotaFarm(deps = {}) {
             challenge,
           })
         }
-        // reward-verification/verify 不在 fU 列表里：不带设备证据头、不带 Reward-Verification 头。
         await ws(auth, 'points/reward-verification/verify', {
           method: 'POST',
           body: { verificationId: challenge.verificationId, ...materials },
@@ -1961,7 +1800,6 @@ export function createQuotaFarm(deps = {}) {
         summary = await summaryFor(auth, { signal })
       } catch (error) {
         if (error instanceof QuotaFarmError && error.authExpired) return failureFromError(error)
-        // 摘要读取失败（非登录失效）不阻塞签到：直接尝试 POST（服务端幂等）。
       }
     }
     if (!options.force && summary?.dailyCheckIn?.status === 'claimed' && summary.dailyCheckIn.businessDate === businessDate) {
@@ -2254,7 +2092,6 @@ export function createQuotaFarm(deps = {}) {
   async function farmOnboardingFor(auth, options = {}) {
     const acc = ensureAccountState(state, accountKeyOf(auth))
     const { signal } = options
-    const force = options.force === true
     let discovery
     try {
       const data = await ws(auth, 'onboarding/tasks', { signal })
@@ -2269,8 +2106,6 @@ export function createQuotaFarm(deps = {}) {
     }
     let candidates = ONBOARDING_KEYS.filter((key) => Object.hasOwn(discovery.tasks, key) && discovery.tasks[key] !== true)
     if (Array.isArray(options.keys)) candidates = candidates.filter((key) => options.keys.includes(key))
-    // 本地去重：已领取/已确认完成的 key 不再重复提交（服务端也可能仍是旧值）；
-    // force 只用于绕过「今天已扫描」缓存，不会绕过这里的本地去重（需要重放可用 options.ignoreLocalDone=true）。
     candidates = candidates.filter((key) => options.ignoreLocalDone === true || !acc.onboardingDone[key])
     const requestedMax = Number.isFinite(Number(options.maxTasks)) ? Math.max(0, Math.floor(Number(options.maxTasks))) : candidates.length
     const limit = Math.min(candidates.length, requestedMax)
@@ -2428,12 +2263,6 @@ export function createQuotaFarm(deps = {}) {
     }
   }
 
-  /**
-   * 每日/一次性奖励编排（按账号 + 北京时间日期幂等）：
-   *   summary → first-login（每账号一次）→ daily-check-in（summary 已签则跳过）
-   *   → onboarding 任务（每账号每天最多扫描一次，逐 key 去重）→ 可选 activation/redeem/pet-work。
-   * 单个步骤失败会写入 errors 并继续；登录失效则提前结束。返回值同时缓存到 state（成功时今日不再重复执行）。
-   */
   async function runDaily(options = {}) {
     const auth = options.auth || await getAuthSafe()
     if (!auth) return { ...notAuthenticated(), date: beijingDateString(new Date(now())), errors: [], pending: [] }
@@ -2479,7 +2308,6 @@ export function createQuotaFarm(deps = {}) {
     }
     const isBenign = (result) => Boolean(result) && (result.ok === true || ['needs-verification', 'cancelled', 'incomplete', 'rejected', 'inactive', 'already-activated', 'already-completed', 'not-granted'].includes(result.kind))
 
-    // 0) summary before
     try {
       report.summaryBefore = await summaryFor(auth, { signal })
     } catch (error) {
@@ -2492,11 +2320,9 @@ export function createQuotaFarm(deps = {}) {
         acc.updatedAt = now()
         return report
       }
-      // 非登录失效：记录但不阻塞（签到/首次登录可独立尝试）
       pushError('summary-before', failure)
     }
 
-    // 1) first-login
     if (options.includeFirstLogin !== false && (force || !acc.firstLoginProcessed)) {
       try {
         const r = await claimFirstLoginFor(auth, { signal })
@@ -2517,7 +2343,6 @@ export function createQuotaFarm(deps = {}) {
     }
     emit({ type: 'step', step: 'first-login', ok: Boolean(report.firstLogin?.ok), loop: false })
 
-    // 2) daily check-in
     if (!report.authExpired && options.includeCheckIn !== false) {
       try {
         const r = await claimDailyCheckInFor(auth, {
@@ -2542,7 +2367,6 @@ export function createQuotaFarm(deps = {}) {
       }
     }
 
-    // 3) onboarding tasks（每天最多发现一次；hard failure 不记 checked，允许后续重试）
     if (!report.authExpired && options.includeOnboarding !== false) {
       if (!force && acc.onboardingCheckedDate === date) {
         report.onboarding = { ok: true, skipped: true, skipReason: 'already-checked-today', results: [], claimedKeys: [], failedKeys: [], pending: [] }
@@ -2580,7 +2404,6 @@ export function createQuotaFarm(deps = {}) {
       }
     }
 
-    // 4) 可选：pet-work rewards（服务端 body 未知；默认不启用）
     if (!report.authExpired && isPlainObject(options.petWork) && options.petWork.enabled === true) {
       try {
         const r = await claimPetWorkRewardFor(auth, { body: options.petWork.body, signal })
@@ -2598,7 +2421,6 @@ export function createQuotaFarm(deps = {}) {
       }
     }
 
-    // 5) 可选：邀请码激活（一次性）
     const inviteCode = typeof options.inviteCode === 'string' && options.inviteCode.trim() ? options.inviteCode.trim() : ''
     if (!report.authExpired && inviteCode && (force || !acc.activationDone)) {
       try {
@@ -2618,7 +2440,6 @@ export function createQuotaFarm(deps = {}) {
       }
     }
 
-    // 6) 可选：兑换码（去重；已兑换过的 code 不再重复提交）
     const codes = Array.isArray(options.redemptionCodes) ? options.redemptionCodes.filter((c) => typeof c === 'string' && c.trim()) : []
     for (const rawCode of codes) {
       if (report.authExpired) break
@@ -2650,7 +2471,6 @@ export function createQuotaFarm(deps = {}) {
       }
     }
 
-    // 7) summary after + 余额耗尽提示
     try {
       report.summaryAfter = await summaryFor(auth, { signal })
     } catch (error) {
@@ -2799,7 +2619,6 @@ export function createQuotaFarm(deps = {}) {
     return result
   }
 
-  // ── 对外方法 ──────────────────────────────────────────────────────────────
   async function pubSummary(options = {}) {
     try {
       const auth = options.auth || await getAuthSafe()
@@ -2918,16 +2737,7 @@ export function createQuotaFarm(deps = {}) {
   }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// 每日北京时间调度器（跨日、幂等、失败重试）
-// ─────────────────────────────────────────────────────────────────────────────
 
-/**
- * 每日调度：每个北京时间自然日最多成功执行一次 run；跨日后自动再次执行。
- * 失败（run 抛错 / 返回 ok:false / authExpired）在同一天内按 retryMs 重试最多 maxRetriesPerDay 次，
- * 用尽后等到下一个北京时间 0 点再试。可注入 now / setTimeoutImpl / random 便于测试。
- * state 可传 createSchedulerState() 持久化；tick({force:true}) 可手动强制触发。
- */
 export function createDailyScheduler({
   run,
   now = () => Date.now(),
@@ -2972,7 +2782,7 @@ export function createDailyScheduler({
 
   function clearTimer() {
     if (timer !== null) {
-      try { clearTimeoutImpl(timer) } catch { /* ignore */ }
+      try { clearTimeoutImpl(timer) } catch { }
       timer = null
     }
   }

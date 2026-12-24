@@ -1,5 +1,3 @@
-// Loomy 工作区 API（Cookie 会话）与桌面登录协议。
-// 端点来自 app.asar：chunk-MYPSKMC3.js（Dr / PointsClient / BrowserLoginService / DeviceEvidenceService）。
 import {
   CLIENT_HEADER,
   CLIENT_ID,
@@ -17,7 +15,6 @@ import { clipText, isPlainObject, parseRetryAfterMs, randomToken, sha256Base64ur
 
 const DEFAULT_TIMEOUT_MS = 30_000
 
-/** 接受裸 token 或完整 Cookie 字符串。 */
 export function normalizeCookie(cookie) {
   const raw = String(cookie ?? '').trim().replace(/^cookie:\s*/i, '')
   if (raw === '') return ''
@@ -42,7 +39,6 @@ export function setCookiesFrom(headers) {
   return single ? [single] : []
 }
 
-/** 从响应 Set-Cookie 提取 loomy_web_session，拼成可复用的 Cookie 头。 */
 export function sessionCookieFromHeaders(headers) {
   const pairs = []
   for (const item of setCookiesFrom(headers)) {
@@ -60,7 +56,6 @@ export class WorkspaceClient {
     this.fetch = fetchImpl
     this.timeoutMs = timeoutMs
     this.clientHeader = clientHeader
-    // LOOMY_SPOOF=1 时该账号的 spoof profile key；UA / X-Loomy-Client 跟随该身份。
     this.spoofKey = spoofKey
   }
 
@@ -71,8 +66,6 @@ export class WorkspaceClient {
   async request(path, { method = 'GET', body, headers = {}, signal, origin = true, timeoutMs = this.timeoutMs, clientHeader = true } = {}) {
     const url = `${this.baseUrl}/api/workspace/${String(path).replace(/^\/+/, '')}`
     const verb = String(method).toUpperCase()
-    // 桌面端工作区请求走 Electron session.fetch(Chromium)：wire 头带 Loomy 的 Chromium UA、zh-CN、
-    // Sec-Fetch-Site: none / Sec-Fetch-Mode: no-cors / Sec-Fetch-Dest: empty 与 br,zstd 的 Accept-Encoding。
     const effectiveClientHeader = spoofClientHeader(this.spoofKey) || this.clientHeader
     const finalHeaders = chromiumHeaders({
       Accept: 'application/json',
@@ -82,7 +75,6 @@ export class WorkspaceClient {
       ...(verb !== 'GET' && verb !== 'HEAD' && origin ? { Origin: new URL(this.baseUrl).origin } : {}),
       ...headers,
     }, { spoofKey: this.spoofKey })
-    // 只读请求（GET/HEAD）在上游 429/5xx/网络错误时重试；POST 不自动重试（避免重复副作用）。
     const canRetry = verb === 'GET' || verb === 'HEAD'
     const maxAttempts = canRetry ? 3 : 1
     let response = null
@@ -110,7 +102,7 @@ export class WorkspaceClient {
       if (canRetry && [429, 500, 502, 503, 504].includes(response.status) && attempt < maxAttempts - 1) {
         const retryAfter = parseRetryAfterMs(response.headers.get('retry-after'))
         const delay = Math.min((retryAfter !== null ? retryAfter : 300 * 2 ** attempt), 10_000)
-        try { await response.body?.cancel?.() } catch { /* ignore */ }
+        try { await response.body?.cancel?.() } catch { }
         await sleep(Math.max(delay, 50), signal)
         response = null
         continue
@@ -152,7 +144,6 @@ export class WorkspaceClient {
   }
 
   async modelSession(options = {}) {
-    // 桌面端 AuthClient 的 POST 不带 Origin（与 GT/points 不同）；见 surface-audit。
     return this.request('auth/model-session', { method: 'POST', body: {}, origin: false, ...options })
   }
 
@@ -240,7 +231,6 @@ export class WorkspaceClient {
   }
 }
 
-// ── 桌面浏览器登录协议 ──────────────────────────────────────────────────
 
 const TOKEN_RE = /^[A-Za-z0-9_-]{1,256}$/
 const CHALLENGE_RE = /^[A-Za-z0-9_-]{43}$/
@@ -253,11 +243,6 @@ export function createPkce() {
   return { verifier, state, codeChallenge }
 }
 
-/**
- * POST /api/auth/desktop/requests → {requestId, authorizeUrl, expiresIn}
- * 桌面端候选体顺序（去重）：[deviceId+attribution, deviceId, attribution+base, base(deviceEvidence), without deviceEvidence]；
- * 只有 400 INVALID_REQUEST/INVALID_PARAM 才回退。attribution 来自安装归因 marker（channel/visitedId，见 attribution.mjs）。
- */
 export async function startDesktopLogin({
   workspaceBase = WORKSPACE_BASE,
   fetchImpl = fetch,
@@ -289,7 +274,8 @@ export async function startDesktopLogin({
     codeChallengeMethod: 'S256',
     deviceEvidence: { version: 1 },
   }
-  const { deviceEvidence: _evidence, ...withoutEvidence } = baseBody
+  const withoutEvidence = { ...baseBody }
+  delete withoutEvidence.deviceEvidence
   const withDevice = machineId ? { ...baseBody, deviceId: machineId } : null
   const withAttr = attrFields ? { ...baseBody, ...attrFields } : null
   const withBoth = machineId && attrFields ? { ...baseBody, deviceId: machineId, ...attrFields } : null
@@ -353,11 +339,9 @@ export async function startDesktopLogin({
   if (parsedUrl.origin !== expected.origin || parsedUrl.pathname !== `${expected.pathname.replace(/\/+$/, '')}/auth/desktop/authorize`) {
     throw new LoomyApiError('Loomy 登录请求响应里的 authorizeUrl 域名/路径不符', { status: response.status, payload })
   }
-  // 桌面端 SD() 要求 authorizeUrl 无用户名/密码、query 只有 request_id 且等于本次请求。
   if (parsedUrl.username || parsedUrl.password || parsedUrl.searchParams.size !== 1 || parsedUrl.searchParams.get('request_id') !== requestId) {
     throw new LoomyApiError('Loomy 登录请求响应里的 authorizeUrl 参数不符', { status: response.status, payload })
   }
-  // 桌面端用登录同一个 requestId 作为证据种子（deviceEvidence.requestId 必须等于登录 requestId）。
   const deviceEvidenceRequestId = isPlainObject(data?.deviceEvidence)
     && Number(data.deviceEvidence.version) === 1
     && typeof data.deviceEvidence.requestId === 'string'
@@ -376,7 +360,6 @@ export async function startDesktopLogin({
   }
 }
 
-/** 解析用户粘贴的登录令牌（loomy-desktop://auth/callback?... 或其中片段）。 */
 export function parseDesktopCallback(text, { expectedState, expectedRequestId } = {}) {
   const raw = String(text ?? '').trim()
   const match = CALLBACK_RE.exec(raw)
@@ -403,7 +386,6 @@ export function parseDesktopCallback(text, { expectedState, expectedRequestId } 
   return { code, state, requestId }
 }
 
-/** POST /api/auth/desktop/token → {data, cookie}；Set-Cookie 里的 loomy_web_session 是工作区会话。 */
 export async function exchangeDesktopLogin({ workspaceBase = WORKSPACE_BASE, requestId, code, verifier, fetchImpl = fetch, clientHeader = CLIENT_HEADER, signal } = {}) {
   const base = String(workspaceBase).replace(/\/+$/, '')
   const response = await fetchImpl(`${base}/api/auth/desktop/token`, {
@@ -431,10 +413,6 @@ export async function exchangeDesktopLogin({ workspaceBase = WORKSPACE_BASE, req
   return { data, cookie, completionToken }
 }
 
-/**
- * POST /api/auth/desktop/complete（登录握手最后一步；桌面端 3 次 / 500ms / 5s 超时，失败忽略）。
- * 仅当 token 响应带 43 位 completionToken 时调用。
- */
 export async function completeDesktopLogin({
   workspaceBase = WORKSPACE_BASE,
   requestId,
@@ -485,7 +463,6 @@ export async function completeDesktopLogin({
   return { ok: false, status: lastStatus, error: clipText(lastError, 200) }
 }
 
-/** 设备 ID：桌面端取 deviceId ?? loomyId ?? loomy_id 并校验格式。 */
 export function pickDeviceId(data) {
   for (const key of ['deviceId', 'loomyId', 'loomy_id']) {
     const value = data?.[key]
@@ -494,7 +471,6 @@ export function pickDeviceId(data) {
   return undefined
 }
 
-/** 从 Cookie 建立完整账号态：/auth/me + /auth/model-session。 */
 export async function buildAuthFromCookie({ cookie, workspaceBase = WORKSPACE_BASE, fetchImpl = fetch, clientHeader = CLIENT_HEADER, signal, fallback = {} } = {}) {
   const normalized = normalizeCookie(cookie)
   if (!normalized) throw new LoomyApiError('Loomy 登录态缺少 loomy_web_session Cookie', { status: 401, code: 'UNAUTHENTICATED' })
@@ -519,7 +495,6 @@ export async function buildAuthFromCookie({ cookie, workspaceBase = WORKSPACE_BA
   } catch (error) {
     sessionError = error
     if (!(error instanceof LoomyApiError) || (error.status !== 401 && error.code !== 'UNAUTHENTICATED')) throw error
-    // Cookie 半有效但模型会话拿不到：仍然保存 Cookie，loader 时可重试
   }
   const now = Date.now()
   const deviceId = pickDeviceId(session)

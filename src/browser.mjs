@@ -1,6 +1,3 @@
-// 最小 Chromium CDP 控制器：启动本机 Chrome/Edge、读/写 Cookie、打开标签页、关闭浏览器。
-// 用途：设备证据页面采集、Geetest 验证页兜底、通用调试（登录已改用免滑块短信/令牌/Cookie，不再用浏览器登录）。
-// 同一时刻只允许一个浏览器实例占用插件 profile（串行队列）。
 import { execFileSync, spawn } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -40,7 +37,7 @@ export function findChromiumExecutable({ env = process.env } = {}) {
   for (const candidate of candidates) {
     try {
       if (candidate && fs.statSync(candidate).isFile()) return candidate
-    } catch { /* next */ }
+    } catch { }
   }
   return ''
 }
@@ -49,11 +46,7 @@ export function browserLaunchArgs({ profileDir, url }) {
   return [
     '--remote-debugging-port=0',
     '--remote-allow-origins=*',
-    // Chrome 159 仅凭 --remote-debugging-port 就会把 navigator.webdriver 置为 true，Loomy 登录/短信安全验证会因此判环境不安全并拒绝发码。
-    // 保留 CDP 自动读 Cookie 的能力，同时关闭 AutomationControlled 指纹（实测 navigator.webdriver=false）。
     '--disable-blink-features=AutomationControlled',
-    // Chrome 159 仅凭 --remote-debugging-port 就会把 navigator.webdriver 置为 true，Loomy 登录/短信安全验证会因此判环境不安全并拒绝发码。
-    // 保留 CDP 自动读 Cookie 的能力，同时关闭 AutomationControlled 指纹（实测 navigator.webdriver=false）。
     `--user-data-dir=${profileDir}`,
     '--no-first-run',
     '--no-default-browser-check',
@@ -75,7 +68,7 @@ async function waitForDevToolsPort(profileDir, { timeoutMs = 30_000, signal } = 
       const [portLine] = fs.readFileSync(portFile, 'utf8').split(/\r?\n/)
       const port = Number(portLine)
       if (Number.isInteger(port) && port > 0) return port
-    } catch { /* not ready */ }
+    } catch { }
     await sleep(120)
   }
   throw new Error(`浏览器调试端口 ${Math.round(timeoutMs / 1000)} 秒内未就绪`)
@@ -97,7 +90,7 @@ function openWs(url, { timeoutMs = 8000 } = {}) {
       return
     }
     const timer = setTimeout(() => {
-      try { socket.close() } catch { /* ignore */ }
+      try { socket.close() } catch { }
       reject(new Error('CDP WebSocket 连接超时'))
     }, timeoutMs)
     timer.unref?.()
@@ -164,7 +157,7 @@ class CdpConnection {
 
   close() {
     this.closed = true
-    try { this.socket.close() } catch { /* ignore */ }
+    try { this.socket.close() } catch { }
   }
 }
 
@@ -176,10 +169,9 @@ function killTree(child) {
     } else {
       child.kill('SIGKILL')
     }
-  } catch { /* already gone */ }
+  } catch { }
 }
 
-// 串行化：同一时间只允许一个浏览器流程使用 profile。
 let browserQueue = Promise.resolve()
 function enqueue(fn) {
   const run = browserQueue.then(fn, fn)
@@ -187,16 +179,12 @@ function enqueue(fn) {
   return run
 }
 
-/**
- * 启动 CDP 浏览器并返回控制器。调用方必须 finally close()。
- * @returns {Promise<{port:number, profileDir:string, navigate(url:string):Promise<void>, openTab(url:string):Promise<void>, cookiesFor(urls:string[]):Promise<Array<object>>, setCookie(cookie:object):Promise<void>, currentUrl():Promise<string>, evaluate(expression:string):Promise<any>, close():Promise<void>}>}
- */
 export async function launchBrowser({ url = 'about:blank', timeoutMs = 30_000, signal, env = process.env, keepOpen = false, profileDir: givenProfileDir = '' } = {}) {
   return enqueue(async () => {
     const executable = findChromiumExecutable({ env })
     if (!executable) throw new Error('没有找到 Chrome / Edge（可用环境变量 LOOMY_DESKTOP_BROWSER 指定可执行文件）')
     const profileDir = givenProfileDir || browserProfileDir()
-    try { fs.rmSync(path.join(profileDir, 'DevToolsActivePort'), { force: true }) } catch { /* ignore */ }
+    try { fs.rmSync(path.join(profileDir, 'DevToolsActivePort'), { force: true }) } catch { }
     const child = spawn(executable, browserLaunchArgs({ profileDir, url }), {
       stdio: 'ignore',
       windowsHide: false,
@@ -211,14 +199,13 @@ export async function launchBrowser({ url = 'about:blank', timeoutMs = 30_000, s
     const close = async () => {
       if (closed) return
       closed = true
-      try { pageConn?.close() } catch { /* ignore */ }
+      try { pageConn?.close() } catch { }
       try {
         if (browserConn && !browserConn.closed) {
           await browserConn.send('Browser.close', {}, { timeoutMs: 2000 }).catch(() => {})
         }
-      } catch { /* ignore */ }
-      try { browserConn?.close() } catch { /* ignore */ }
-      // 等进程退出，再兜底杀树
+      } catch { }
+      try { browserConn?.close() } catch { }
       const exited = await Promise.race([
         new Promise((resolve) => child.once('exit', () => resolve(true))),
         sleep(1200).then(() => false),
@@ -264,11 +251,10 @@ export async function launchBrowser({ url = 'about:blank', timeoutMs = 30_000, s
           await conn.send('Page.navigate', { url: nextUrl })
         },
         async openTab(tabUrl) {
-          // Chrome 111+ 的 /json/new 需要 PUT；失败时退回 Target.createTarget
           try {
             const response = await fetch(`http://127.0.0.1:${port}/json/new?${encodeURIComponent(tabUrl)}`, { method: 'PUT', signal: AbortSignal.timeout(4000) })
             if (response.ok) return
-          } catch { /* fallback */ }
+          } catch { }
           await browserConn.send('Target.createTarget', { url: tabUrl })
         },
         async cookiesFor(urls) {
@@ -316,8 +302,8 @@ export async function launchBrowser({ url = 'about:blank', timeoutMs = 30_000, s
       }
       return controller
     } catch (error) {
-      try { browserConn?.close() } catch { /* ignore */ }
-      try { pageConn?.close() } catch { /* ignore */ }
+      try { browserConn?.close() } catch { }
+      try { pageConn?.close() } catch { }
       killTree(child)
       if (keepOpen) throw error
       throw new Error(`启动浏览器失败：${clipText(error?.message ?? error, 200)}`)
@@ -325,7 +311,6 @@ export async function launchBrowser({ url = 'about:blank', timeoutMs = 30_000, s
   })
 }
 
-/** 打开用户默认浏览器（非 CDP）；返回是否成功发起。 */
 export function openExternalUrl(url) {
   try {
     if (process.platform === 'win32') {

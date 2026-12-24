@@ -1,11 +1,9 @@
-// 积分显示、每日自动签到、手动签到（含极验 Geetest 安全验证页与设备证据）。
 import {
   AUTH_ERROR_CODE,
   MODEL_BASE,
   OK_CODE,
   REWARD_VERIFICATION_INVALID,
   REWARD_VERIFICATION_REQUIRED,
-  WORKSPACE_BASE,
 } from './constants.mjs'
 import { LoomyApiError, rewardChallengeFrom } from './errors.mjs'
 import { nodeFetchHeaders } from './desktop-headers.mjs'
@@ -36,7 +34,6 @@ export function normalizeDailyCheckIn(raw) {
   return { status, amount, businessDate, resetsAt }
 }
 
-/** /auth/points-summary → {permanent, daily, total, dailyCheckIn} */
 export function normalizeSummary(data) {
   const source = isPlainObject(data) ? data : {}
   const permanent = numberOrNull(source.permanent)
@@ -59,7 +56,6 @@ export function checkinStatusText(dailyCheckIn, businessDate = beijingDateString
   return ''
 }
 
-/** magpie usage：每日 / 永久 / 全部总积分三个余额窗口（aside 只展示，不参与路由，也不限流）。 */
 export function buildUsageWindows(summary, { now = Date.now(), actions = false } = {}) {
   const windows = []
   const statusText = checkinStatusText(summary.dailyCheckIn)
@@ -130,11 +126,6 @@ export function classifyCheckinError(error) {
   return { kind: 'failed', message: clipText(error?.message ?? error, 240) }
 }
 
-/**
- * 调一次 daily-check-in 并归一化结果（不处理风控/验证的后续动作）。
- * expectedAvailable=true 表示调用前摘要明确显示「今日待领取」，此时 claimed 才算本次领取。
- * 摘要没给签到状态时（例如网关余额兜底），只如实报告「今日已确认」，不虚构 credit。
- */
 export async function submitDailyCheckIn({ client, businessDate, verificationId, evidenceHeaders, expectedAvailable = false, signal } = {}) {
   try {
     const data = await client.dailyCheckIn(
@@ -167,7 +158,6 @@ export async function submitDailyCheckIn({ client, businessDate, verificationId,
   }
 }
 
-/** 备用余额来源：网关侧 /api/v2/points/records（hub/社区插件真机验证过的双池余额）。 */
 export async function fetchGatewayBalances({ auth, fetchImpl = fetch, signal } = {}) {
   const token = typeof auth?.access === 'string' ? auth.access.trim() : ''
   if (!token) return null
@@ -183,7 +173,6 @@ export async function fetchGatewayBalances({ auth, fetchImpl = fetch, signal } =
   signals.push(AbortSignal.timeout(20_000))
   const response = await fetchImpl(url, {
     method: 'GET',
-    // 网关侧余额接口（桌面端不用，仅兜底）；模型网关请求走 Node fetch，默认头对齐 Node/undici。
     headers: { ...nodeFetchHeaders({ Accept: 'application/json', token, Authorization: `Bearer ${token}` }) },
     redirect: 'error',
     signal: signals.length === 1 ? signals[0] : AbortSignal.any(signals),
@@ -231,14 +220,13 @@ export function createPointsService({
       const data = await client.pointsSummary(signal ? { signal } : {})
       return normalizeSummary(data)
     } catch (error) {
-      // 工作区 Cookie 失效或接口异常时，回退到网关侧双池余额（只缺签到状态）
       try {
         const fallback = await fetchGatewayBalances({ auth, fetchImpl, signal })
         if (fallback) {
           log(`[loomy-desktop] points-summary 不可用（${clipText(error?.message ?? error, 120)}），已回退网关余额`)
           return fallback
         }
-      } catch { /* 保留原始错误 */ }
+      } catch { }
       throw error
     }
   }
@@ -275,24 +263,18 @@ export function createPointsService({
     }
   }
 
-  /**
-   * 签到 + 设备证据：
-   *  1. 先用 headersForGrant（奖励路径语义：缓存 → 触发 silent 并等待；不弹可见浏览器）；
-   *  2. 若被 403 要求同意，允许交互时（手动签到 / 用户已在验证流程）才打开系统默认浏览器完成同意；
-   *  3. 自动签到不自动弹浏览器，直接提示用户手动点「立即签到」。
-   */
   async function claimWithEvidence({ auth, client, businessDate, verificationId, allowEvidence, allowInteractive = false, expectedAvailable, signal }) {
     let evidenceHeaders = evidence?.headersFor ? evidence.headersFor(auth) : {}
     if (allowEvidence && evidence?.headersForGrant) {
       try {
         evidenceHeaders = await evidence.headersForGrant(auth, { timeoutMs: 12_000, signal })
-      } catch { /* 保持缓存头 */ }
+      } catch { }
     }
     let result = await submitDailyCheckIn({ client, businessDate, verificationId, evidenceHeaders, expectedAvailable, signal })
     if ((result.kind === 'evidence-required' || result.kind === 'consent-required') && allowEvidence && evidence) {
       let headers = evidenceHeaders
       if (!headers?.['X-Loomy-Device-Token'] && evidence.headersForGrant && evidenceHeaders?.['X-Loomy-Device-Token'] === undefined) {
-        try { headers = await evidence.headersForGrant(auth, { timeoutMs: 12_000, signal }) } catch { /* ignore */ }
+        try { headers = await evidence.headersForGrant(auth, { timeoutMs: 12_000, signal }) } catch { }
       }
       if (!headers?.['X-Loomy-Device-Token'] && allowInteractive && evidence.ensureInteractive) {
         log('[loomy-desktop] 签到被要求完成设备证据同意，打开浏览器等待确认')
@@ -305,7 +287,6 @@ export function createPointsService({
     return result
   }
 
-  /** 创建 Geetest 安全验证页并打开浏览器；验证通过后自动 verifyReward + 重放签到。 */
   async function startGeetestVerification({ auth, client, challenge, today, expectedAvailable }) {
     const { id, url } = await verifyServer.createSession({
       captchaId: challenge.captchaId,
@@ -349,7 +330,6 @@ export function createPointsService({
     }
   }
 
-  /** magpie auth.checkin：每个北京日一次，自动尝试完成（需要 Geetest 时默认自动打开验证页）。 */
   async function autoCheckin(getAuth, _provider, options = {}) {
     const auth = await Promise.resolve().then(() => getAuth()).catch(() => null)
     if (!auth || (!auth.cookie && !auth.refresh)) {
@@ -404,7 +384,6 @@ export function createPointsService({
     }
   }
 
-  /** 手动签到：立即尝试；需要安全验证时开本地 Geetest 页并在完成后自动签到。 */
   async function manualCheckin(getAuth) {
     const auth = await Promise.resolve().then(() => getAuth()).catch(() => null)
     if (!auth || (!auth.cookie && !auth.refresh)) {

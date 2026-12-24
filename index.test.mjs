@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { LoomyDesktopAuthPlugin, _internal } from './index.mjs'
+import LoomyDesktopAuthPlugin, { _internal } from './index.mjs'
 import {
   AUTH_ERROR_CODE,
   CLIENT_HEADER,

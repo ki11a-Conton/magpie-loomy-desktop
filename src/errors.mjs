@@ -1,4 +1,3 @@
-// 上游错误语义：workspace 信封 {success,data,code,error}；模型通道 code/desc 信封 + 纯 OpenAI JSON。
 import { AUTH_ERROR_CODE, OK_CODE, REWARD_VERIFICATION_REQUIRED } from './constants.mjs'
 import { clipText, isPlainObject } from './util.mjs'
 
@@ -31,7 +30,6 @@ export function rewardChallengeFrom(payload) {
   }
 }
 
-/** workspace 信封：{success:true,data} / {success:false,code,error}。 */
 export function parseWorkspaceEnvelope(payload, status) {
   if (!isPlainObject(payload)) {
     throw new LoomyApiError(`Loomy 工作区返回了非对象响应（HTTP ${status}）`, { status, payload, domain: 'workspace' })
@@ -55,7 +53,6 @@ export function parseWorkspaceEnvelope(payload, status) {
   throw new LoomyApiError(`Loomy 工作区响应格式无效（HTTP ${status}）`, { status, payload, domain: 'workspace' })
 }
 
-/** 模型通道的旧信封：{code:'000000',data} / {code:'100002',desc}。 */
 export function parseLegacyEnvelope(payload) {
   if (!isPlainObject(payload)) return { ok: true, code: '', message: '', data: payload }
   const code = typeof payload.code === 'string' ? payload.code : ''
@@ -67,7 +64,6 @@ export function parseLegacyEnvelope(payload) {
   return { ok: false, code, message, data: payload.data }
 }
 
-/** 401（登录失效）：带 x-magpie-sign-in: expired，让 magpie 标记该账号并停止重试。 */
 export function signInExpiredResponse(message = 'Loomy 登录态已失效，请重新登录') {
   const response = Response.json(
     { error: { type: 'provider_error', code: 'loomy_auth_expired', message } },
@@ -77,7 +73,6 @@ export function signInExpiredResponse(message = 'Loomy 登录态已失效，请�
   return response
 }
 
-/** 网关卡/防火墙拦截：不是登录失效，保住账号槽（x-magpie-sign-in: kept）。 */
 export function authBlockedResponse(status, detail) {
   const response = Response.json(
     {
@@ -100,7 +95,6 @@ export function providerErrorResponse(status, message, { type = 'provider_error'
   )
 }
 
-/** 上游网关级故障：同渠道共用网关，换号无用；用 400 一次即止，正文保留真实 HTTP 状态。 */
 export function upstreamFaultResponse(status, message) {
   return Response.json(
     {

@@ -1,7 +1,4 @@
-// 极验 Geetest v4 安全验证本地页：桌面端 risk/isolated.html 的同款流程。
-// 只做一件事：把用户完成的 captcha materials 交给调用方去 verifyReward + 重放签到。
-import { GEETEST_SCRIPT_URL } from './constants.mjs'
-import { escapeHtml, pageShell, readJsonBody, sendHtml, sendJson, startLocalServer } from './local-server.mjs'
+import { pageShell, readJsonBody, sendHtml, sendJson, startLocalServer } from './local-server.mjs'
 import { randomSessionId } from './local-server.mjs'
 import { clipText } from './util.mjs'
 
@@ -91,7 +88,7 @@ export class GeetestServer {
       verificationId,
       expiresAt: Number.isFinite(Number(expiresAt)) ? Number(expiresAt) : this.now() + 10 * 60 * 1000,
       businessDate,
-      complete, // async (materials) => { ok, message, outcome }
+      complete,
       status: 'pending',
       message: '等待完成安全验证…',
       createdAt: this.now(),
@@ -205,5 +202,4 @@ export class GeetestServer {
   }
 }
 
-/** 给页面用的标题（测试/调试导出）。 */
 export const _internal = { verifyPage, SERVER_IDLE_CLOSE_MS }

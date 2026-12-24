@@ -1,6 +1,3 @@
-// 模型目录：与桌面端一致，先 /desktop/models（Chromium session.fetch 风格头 + Bearer，不带 token 头）
-// → 回退 /models（token + Bearer，兼容老会话）→ 内置兜底。
-// 行类型 chat / image / video；chat 模型带 reasoning 档位与倍率。
 import { FALLBACK_CHAT_MODELS, FREE_MODEL_ID, FREE_MODEL_NAME, FREE_QWEN_MODEL_ID, FREE_QWEN_MODEL_NAME, MODEL_BASE, REASONING_EFFORTS } from './constants.mjs'
 import { chromiumHeaders } from './desktop-headers.mjs'
 import { clipText, isPlainObject } from './util.mjs'
@@ -84,7 +81,6 @@ export function buildChatModel({ id, name, context, output, image = false, effor
   }
 }
 
-/** 免费通道虚拟模型（purpose 0 积分全量 chat：assistant.completion → spark-x2.6）。 */
 export function freeChatModel() {
   return buildChatModel({
     id: FREE_MODEL_ID,
@@ -97,7 +93,6 @@ export function freeChatModel() {
   })
 }
 
-/** 免费通道虚拟模型（purpose 0 积分全量 chat：assistant.asr-correct → qwen3.8-flash）。 */
 export function freeQwenModel() {
   return buildChatModel({
     id: FREE_QWEN_MODEL_ID,
@@ -110,7 +105,6 @@ export function freeQwenModel() {
   })
 }
 
-/** 在模型表里挂上免费通道虚拟模型（不修改传入对象）。 */
 export function withFreeModel(models) {
   const out = { ...(models && typeof models === 'object' ? models : {}) }
   out[FREE_MODEL_ID] = freeChatModel()
@@ -118,7 +112,6 @@ export function withFreeModel(models) {
   return out
 }
 
-/** 内置兜底目录（未登录/线上目录不可用时的 config 默认值）。 */
 export function fallbackModels() {
   const out = {}
   for (const [id, meta] of Object.entries(FALLBACK_CHAT_MODELS)) {
@@ -149,7 +142,6 @@ function rowsOf(payload) {
   return []
 }
 
-/** /api/v1/models（hub 与社区插件实测的 OpenAI 风格目录）。 */
 export function normalizeGatewayModels(payload) {
   const rows = rowsOf(payload)
   const models = {}
@@ -161,8 +153,6 @@ export function normalizeGatewayModels(payload) {
     const lowerList = (value) => (Array.isArray(value) ? value.map((x) => String(x).toLowerCase()) : [])
     const outputs = lowerList(caps.output_modalities ?? row.output_modalities ?? row.outputTypes ?? row.output_types)
     const inputs = lowerList(caps.input_modalities ?? row.input_modalities ?? row.inputTypes ?? row.input_types)
-    // 线上 /models 的 type 把 Seedance 视频模型也标成 chat；以 capabilities.output_modalities 为准：
-    // text → chat，image → image，video → video；都没有时才回退 row.type。
     const typeRaw = typeof row.type === 'string' && row.type.trim() !== '' ? row.type.trim().toLowerCase() : 'chat'
     const type = outputs.includes('text')
       ? 'chat'
@@ -195,8 +185,6 @@ export function normalizeGatewayModels(payload) {
     const defaultEffort = typeof row.default_reasoning_effort === 'string'
       ? row.default_reasoning_effort
       : (typeof row.defaultEffort === 'string' ? row.defaultEffort : undefined)
-    // capabilities.reasoning === false 的模型（如 spark-x2.6）绝不能挂推理档位；
-    // 只有明确 reasoning=true 或提供了 reasoning_efforts 才视为推理模型。
     const capReasoning = typeof caps.reasoning === 'boolean' ? caps.reasoning : (typeof row.reasoning === 'boolean' ? row.reasoning : undefined)
     const reasoning = capReasoning === true || (capReasoning === undefined && efforts !== undefined && efforts.length > 0)
     const toolCall = typeof caps.function_calling === 'boolean'
@@ -219,7 +207,6 @@ export function normalizeGatewayModels(payload) {
   return models
 }
 
-/** /api/v1/desktop/models（桌面端官方目录，协议字段更全）。 */
 export function normalizeDesktopModels(payload) {
   const rows = rowsOf(payload)
   const models = {}
@@ -229,12 +216,9 @@ export function normalizeDesktopModels(payload) {
     if (!isSafeId(id)) continue
     const caps = isPlainObject(row.capabilities) ? row.capabilities : {}
     const lowerList = (value) => (Array.isArray(value) ? value.map((x) => String(x).toLowerCase()) : [])
-    // 真实 2.0.2 /desktop/models 行没有 outputTypes/inputTypes，类型/模态在 capabilities.*_modalities；
-    // 仍兼容旧的 output_types/input_types（测试与早期接口）。
     const outputs = lowerList(caps.output_modalities ?? row.output_modalities ?? row.outputTypes ?? row.output_types)
     const inputs = lowerList(caps.input_modalities ?? row.input_modalities ?? row.inputTypes ?? row.input_types)
     const typeRaw = typeof row.type === 'string' && row.type.trim() !== '' ? row.type.trim().toLowerCase() : 'chat'
-    // 真实视频模型（Seedance）的 type 写成 chat、output_modalities=["video"]；以输出模态为准。
     const type = outputs.includes('text')
       ? 'chat'
       : outputs.includes('image')
@@ -312,17 +296,12 @@ async function getJson(fetchImpl, url, headers, signal, timeoutMs = 30_000) {
   return { response, text, payload }
 }
 
-/**
- * 拉取线上目录；全部失败返回 { models: fallback, source: 'fallback' }。
- * 如果拿不到模型会话（access 为空）直接返回 fallback。
- */
 export async function fetchModelCatalog({ auth, fetchImpl = fetch, signal, log = () => {} } = {}) {
   const token = typeof auth?.access === 'string' ? auth.access.trim() : ''
   if (!token) return { models: fallbackModels(), source: 'fallback' }
   const base = String(auth?.modelBaseUrl || MODEL_BASE).replace(/\/+$/, '')
   const errors = []
   const spoofKey = auth?.userId || auth?.accountId || ''
-  // 桌面端源码：GET <base>/desktop/models，headers 仅 Accept: application/json + Authorization: Bearer（session.fetch）。
   try {
     const { response, payload } = await getJson(fetchImpl, `${base}/desktop/models`, chromiumHeaders({
       Accept: 'application/json',
@@ -338,7 +317,6 @@ export async function fetchModelCatalog({ auth, fetchImpl = fetch, signal, log =
   } catch (error) {
     errors.push(`/desktop/models ${clipText(error?.message ?? error, 120)}`)
   }
-  // 回退：OpenAI 风格 /models（部分会话只认 token 头；桌面端不用它，仅作兼容）。
   try {
     const { response, payload } = await getJson(fetchImpl, `${base}/models`, chromiumHeaders({
       Accept: 'application/json',

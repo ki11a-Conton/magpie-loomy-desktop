@@ -1,4 +1,3 @@
-// 本地 HTTP 服务（127.0.0.1 随机端口）：登录状态页、Geetest 安全验证页。
 import http from 'node:http'
 import { randomToken } from './util.mjs'
 
@@ -16,7 +15,7 @@ export async function startLocalServer({ handler, pathPrefix = '/', signal } = {
         try {
           if (!res.headersSent) res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' })
           res.end(`server error: ${error?.message ?? error}`)
-        } catch { /* ignore */ }
+        } catch { }
       })
   })
   const port = await new Promise((resolve, reject) => {
@@ -36,7 +35,7 @@ export async function startLocalServer({ handler, pathPrefix = '/', signal } = {
     if (closed) return resolve()
     closed = true
     try { server.close(() => resolve()) } catch { resolve() }
-    setTimeout(() => { try { server.closeAllConnections?.() } catch { /* ignore */ } }, 50).unref?.()
+    setTimeout(() => { try { server.closeAllConnections?.() } catch { } }, 50).unref?.()
   })
   signal?.addEventListener?.('abort', () => { close() }, { once: true })
   return { port, base, url: `${base}${pathPrefix}`, close }

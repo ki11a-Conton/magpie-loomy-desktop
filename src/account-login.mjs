@@ -1,7 +1,3 @@
-// 短信验证码登录（免滑块）：移植自 @magpie-community/opencode-loomy-auth（MIT）
-// 及其上游 aimod-cc/agent2api 的 Loomy 登录链路。
-// 账号域 https://account.xfinfr.com（CAccount）：POST /login/phone/sendMsgCode → 6 位码 → /login/phone/checkCode，
-// 两步都带 HMAC-SHA1 九段签名（AK/SK 为桌面客户端内置常量）。无需网页登录/极验滑块。
 import { createHash, createHmac, randomUUID } from 'node:crypto'
 import { MODEL_BASE, WORKSPACE_BASE } from './constants.mjs'
 import { toAuthSuccess } from './login.mjs'
@@ -23,7 +19,6 @@ const appId = () => env('LOOMY_XFYUN_APP_ID', 'GM3LOOMY')
 const codeOf = (payload) => String(payload?.code ?? '').trim()
 const messageOf = (payload) => String(payload?.desc ?? payload?.message ?? '').trim()
 
-// 中国大陆 11 位手机号；兼容 +86 / 86 前缀、空格与连字符。
 export function normalizePhone(raw) {
   const trimmed = String(raw ?? '').replace(/[\s-]/g, '')
   let digits = trimmed.replace(/^\+86/, '')
@@ -31,7 +26,6 @@ export function normalizePhone(raw) {
   return /^1[3-9]\d{9}$/.test(digits) ? digits : null
 }
 
-// 可选网页会话：只填 loomy_web_session 的值，或整段 Cookie 头。
 export function webSessionInput(raw) {
   const s = String(raw ?? '').trim()
   if (!s) return { cookie: '' }
@@ -50,7 +44,6 @@ const makeBase = () => ({
   traceid: [...createHash('md5').update(randomUUID()).digest().slice(0, 16)].map((b) => b.toString(16).padStart(2, '0')).join(''),
 })
 
-// ── account 域 HMAC-SHA1 九段签名（与社区插件 signHeaders 同款）──
 function escapeSegment(segment) {
   return encodeURIComponent(segment).replace(/[!'()*]/g, (ch) => '%' + ch.charCodeAt(0).toString(16).toUpperCase())
 }
@@ -104,10 +97,6 @@ export async function loginBySmsCode(phone, mcode, msgid, { fetchImpl = fetch } 
   }, { fetchImpl })
 }
 
-/**
- * magpie oauth 方法：prompts 先收集手机号（+可选网页会话）→ authorize 发码 → callback 收 6 位码完成登录。
- * 返回 { url:'', method:'code', instructions, callback }，与社区插件一致。
- */
 export async function startSmsLogin({ inputs, fetchImpl = fetch, log = () => {} } = {}) {
   const phone = normalizePhone(inputs?.phone)
   if (!phone) return { type: 'failed', error: '请填写 11 位中国大陆手机号' }

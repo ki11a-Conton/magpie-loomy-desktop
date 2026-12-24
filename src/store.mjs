@@ -1,5 +1,3 @@
-// 插件数据目录：浏览器 profile、设备 ID、设备证据缓存。
-// 目录固定为 ~/.config/magpie/loomy-desktop（可用 LOOMY_DESKTOP_DATA 覆盖）。
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -45,7 +43,6 @@ export function writeJsonFile(file, value) {
   }
 }
 
-/** 官方 model-session 下发的 deviceId 优先；否则按 userId 派生一个稳定、格式合法的设备 ID。 */
 export function stableDeviceId({ deviceId, userId, accountId } = {}) {
   const given = typeof deviceId === 'string' ? deviceId.trim() : ''
   if (/^[A-Za-z0-9][A-Za-z0-9._~-]{0,63}$/.test(given)) return given
@@ -74,22 +71,16 @@ export function persistDeviceId(userId, deviceId) {
 
 const DEVICE_ID_RE = /^desktop-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/
 
-/**
- * 本机 Loomy 桌面客户端自己的设备 ID（~/.loomy/device-id）。
- * 用它发请求 = 与官方客户端同一台设备，是反风控里最稳的一项。
- */
 export function installDeviceId({ env = process.env, home = os.homedir() } = {}) {
   const base = String(env.LOOMY_HOME ?? '').trim() || path.join(home, '.loomy')
   try {
     const raw = fs.readFileSync(path.join(base, 'device-id'), 'utf8').trim()
     if (DEVICE_ID_RE.test(raw)) return raw
-  } catch { /* missing */ }
+  } catch { }
   return ''
 }
 
-/** 优先级：服务端下发的 deviceId > 本机官方客户端设备 ID > 按账号派生的稳定 ID。 */
 export function resolveDeviceId(auth) {
-  // LOOMY_SPOOF=1：每账号一套持久化伪造设备 ID（优先于 model-session 下发 / ~/.loomy/device-id）。
   const spoofed = spoofedDeviceId(auth)
   if (spoofed) return spoofed
   const given = typeof auth?.deviceId === 'string' ? auth.deviceId.trim() : ''

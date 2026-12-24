@@ -1,5 +1,3 @@
-// 登录辅助：粘贴登录令牌（免滑块短信登录在 account-login.mjs；Cookie 登录在 index.mjs）。
-// 粘贴登录令牌：授权的页面点「复制登录令牌」，粘贴 loomy-desktop://auth/callback?...。
 import { WORKSPACE_BASE } from './constants.mjs'
 import { adoptSpoofIdentity, isSpoofEnabled } from './spoof.mjs'
 import {
@@ -11,9 +9,8 @@ import {
 } from './workspace.mjs'
 
 export function toAuthSuccess(auth) {
-  // LOOMY_SPOOF=1：登录成功后把登录槽的伪造机器身份采纳为账号身份（已有账号身份则保持）。
   if (isSpoofEnabled() && auth?.userId) {
-    try { adoptSpoofIdentity('login', auth.userId, { consumeSource: true }) } catch { /* 身份采纳失败不影响登录 */ }
+    try { adoptSpoofIdentity('login', auth.userId, { consumeSource: true }) } catch { }
   }
   return {
     type: 'success',
@@ -34,11 +31,6 @@ export function toAuthSuccess(auth) {
   }
 }
 
-/**
- * 粘贴登录令牌登录（method: 'code'）。
- * 若登录请求响应带 deviceEvidence.requestId，登录成功后把 (requestId, login verifier) 交给 EvidenceManager.acceptLogin
- * 直接轮询 result（桌面端语义：不重新 requests、不开浏览器）。
- */
 export async function startPasteLogin({ workspaceBase = WORKSPACE_BASE, fetchImpl = fetch, log = () => {}, evidence = null } = {}) {
   const login = await startDesktopLogin({ workspaceBase, fetchImpl })
   return {
@@ -62,7 +54,6 @@ export async function startPasteLogin({ workspaceBase = WORKSPACE_BASE, fetchImp
         fetchImpl,
         signal,
       })
-      // 桌面端登录握手最后一步：token 响应带 43 位 completionToken 时调用 /auth/desktop/complete（失败忽略）。
       if (completionToken) {
         try {
           const confirmed = await completeDesktopLogin({
@@ -74,7 +65,7 @@ export async function startPasteLogin({ workspaceBase = WORKSPACE_BASE, fetchImp
             signal,
           })
           log(`[loomy-desktop] 登录完成确认：${confirmed?.ok ? 'ok' : `skipped/failed (${confirmed?.error || confirmed?.reason || 'unknown'})`}`)
-        } catch { /* 桌面端同样忽略 */ }
+        } catch { }
       }
       const cookieHeader = cookie || ''
       if (!cookieHeader) {
@@ -94,7 +85,7 @@ export async function startPasteLogin({ workspaceBase = WORKSPACE_BASE, fetchImp
         try {
           evidence.acceptLogin(auth, { requestId: login.deviceEvidenceRequestId, codeVerifier: login.verifier })
           log('[loomy-desktop] 已用登录种子 deviceEvidence 启动后台证据轮询（acceptLogin）')
-        } catch { /* 不阻塞登录 */ }
+        } catch { }
       }
       return toAuthSuccess(auth)
     },

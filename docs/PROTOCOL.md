@@ -27,7 +27,7 @@
     - 真实探针：**登录完成前**用现有 Cookie 轮询该 seed 的 result → 6 次（0→10.7s）全部 **409 `DEVICE_EVIDENCE_EXPIRED`**（cancel 也 409）；授权页在 `authorized` 时才会调用 `device-evidence/open {requestId, collect:true}`，仅当 `sessionStorage['loomy-device-consent:<requestId>:<consentVersion>']==='yes'` 才采集、否则 `finish skipped`，随后自动跳转回调。→ seed 只在真实授权页采集后可能 delivered；未完成真实登录，delivered/skipped 路径未验证。
 - 登录态交换：`GET /api/workspace/auth/me`（userId / phone 等）→ `POST /api/workspace/auth/model-session` →
   `{session, baseUrl, expiresAt, deviceId?}`。session 约 32 字符，有效期约 14 天；临近过期/401/业务码 `100002` 时用 Cookie 重换。
-- 三种登录方式（浏览器自动捕捉 / 粘贴回调令牌 / 粘贴 Cookie）最终等价于同一套 `loomy_web_session` + `model-session`。
+- - 登录方式（当前）：① **短信验证码登录（免滑块）**——`POST https://account.xfinfr.com/login/phone/sendMsgCode` → 6 位码 → `/login/phone/checkCode`，两步带 HMAC-SHA1 九段签名（`Authorization: account <AK>:<sig>`、`Date`/`Nonce`/`Content-Type`/`Content-MD5`；AK/SK/appid 为客户端内置常量），直接返回 `session`（14 天）与 `userid`，不经过网页登录/极验；可同时填 `loomy_web_session`。② 粘贴回调令牌（`/api/auth/desktop/requests` → authorize → `/api/auth/desktop/token` → `loomy_web_session`）。③ 粘贴 `loomy_web_session` Cookie → `auth/me` → `auth/model-session`。原「浏览器自动捕捉登录」已移除（极验滑块在插件窗口无法稳定通过）。
 
 ## 3. 模型目录
 
@@ -127,3 +127,14 @@
 - 登录失效：HTTP 401 或业务码 `100002` / `UNAUTHENTICATED` / `CORE_CREDENTIAL_LOGIN_REQUIRED` → 续期；Cookie 失效返回 `signIn: expired`（`x-magpie-sign-in: expired`）。
 - 上游故障：`error.code: loomy_upstream_*`（400/502 等，视情况）；429 见上；本地参数错误 400；超限 413；未支持路由 404。
 - 模型目录请求失败不会让插件报错，回退内置列表（8 个兜底 chat 模型）。
+
+
+## 8. 2026-12-24 上游变化：免费 purpose 下线
+
+- `X-Loomy-Request-Purpose: assistant.asr-correct`（qwen3.8-flash）与 `pet.comment`（spark-x2.6）→ 400 `该功能用途已下线，请升级客户端`。
+- `assistant.completion`（spark-x2.6）→ 400 `输入补全请使用专用接口 /api/v1/free/assistant/completion`。
+- legacy `POST /api/v1/free/assistant/completion` 仍可 0 积分（spark-x2.6，`mode: continue|predict`，约 15 completion tokens/段）；偶发 429「模型服务当前繁忙」。
+- 其它 purpose 不变（chat.title→spark、kb.vision→qwen、kb.audio→doubao-seed-2.0-mini、feed.generate/feed.profile→Hy4-Flash、memory.dream/memory.extract/skills.learn/image.edit 保留 deepseek，均扣 1 分）。
+- 插件行为：显式选 `loomy-free`/`loomy-free-qwen` 遇到 400 时默认返回 HTTP 400 `code=loomy_free_purpose_retired`（响应头 `x-loomy-free-retired: 1`），不再静默降级；`LOOMY_DESKTOP_FREE_LEGACY_FALLBACK=1` 时回退 legacy（`x-loomy-free-fallback: legacy`、`x-loomy-free-model: loomy-free`）。普通模型 402 配额回退链不变。
+- 免费额度：此前实测 purpose 通道有每账号每日免费次数（北京时间 0 点重置）与 90 次/60 秒 短时限流；免费次数用尽返回 429「今日免费次数已用完，请明天再试」，插件立即返回 400 `loomy_free_calls_exhausted`（不重试、不进入账号冷却、不影响付费模型）。
+- 网页端 purpose 映射表还包含 `chat.message`、`agent.authoring`、`image.analyze`、`image.generate`、`video.generate`、`kb.summary`、`kb.embed`、`memory.recall`、`skill.evolution`、`skill.curator`、`pet.reward`；2026-12-24 用 spark 请求实测均 1 分（或已下线），未发现新的 0 分 purpose。

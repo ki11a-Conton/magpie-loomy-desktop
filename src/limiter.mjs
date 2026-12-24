@@ -1,10 +1,3 @@
-// 上游限流自适应控制器（每账号一个）。
-// 设计目标：正常情况下不加任何人为限速；一旦上游返回 429 / 限流信封，就：
-//   1) 全账号冷却（尊重 Retry-After，无则指数退避 + 抖动）
-//   2) 并发上限减半、请求起步间隔加倍（AIMD）
-//   3) 请求排队而不是直接失败（调用方 signal 取消时立即退出队列）
-//   4) 连续成功后再逐步恢复并发、缩短间隔，直到回到无限制状态。
-// 只在上游明确限流时起作用，平时 limit=maxConcurrency（默认 64）、minInterval=0。
 
 export function abortErrorOf(signal) {
   return signal?.reason ?? new DOMException('Aborted', 'AbortError')
@@ -69,7 +62,6 @@ export class AdaptiveLimiter {
     return Math.max(0, this.nextStartAt - now)
   }
 
-  /** 等待一个并发槽位 + 全局限速闸门；resolve(release)。 */
   acquire(signal) {
     if (signal?.aborted) return Promise.reject(abortErrorOf(signal))
     return new Promise((resolve, reject) => {
@@ -108,7 +100,7 @@ export class AdaptiveLimiter {
       }
       const waiter = this.queue.shift()
       if (waiter.signal?.aborted) {
-        try { waiter.signal.removeEventListener('abort', waiter.onAbort) } catch { /* ignore */ }
+        try { waiter.signal.removeEventListener('abort', waiter.onAbort) } catch { }
         waiter.reject(abortErrorOf(waiter.signal))
         continue
       }
@@ -123,12 +115,11 @@ export class AdaptiveLimiter {
       }
       try {
         if (waiter.signal && waiter.onAbort) waiter.signal.removeEventListener('abort', waiter.onAbort)
-      } catch { /* ignore */ }
+      } catch { }
       waiter.resolve(release)
     }
   }
 
-  /** 记录一次正常响应；连续成功后缓慢恢复并发/间隔。 */
   onSuccess() {
     this.successStreak += 1
     if (this.successStreak < this.recoverEvery) return
@@ -148,11 +139,6 @@ export class AdaptiveLimiter {
     this.pump()
   }
 
-  /**
-   * 记录一次 429 / 限流信封。
-   * @param {{retryAfterMs?: number|null}} info
-   * @returns {number} 本次施加的冷却毫秒数
-   */
   onRateLimited({ retryAfterMs = null } = {}) {
     const now = this.now()
     this.rateLimitedCount += 1
@@ -165,7 +151,6 @@ export class AdaptiveLimiter {
     const told = Number.isFinite(retryAfterMs) && retryAfterMs > 0 ? Math.round(retryAfterMs) : 0
     let cooldown
     if (told > 0) {
-      // 明确告知的 Retry-After 完整尊重（上限 maxCooldownMs，默认 5 分钟）
       cooldown = Math.min(Math.max(told, this.cooldownBaseMs), this.maxCooldownMs)
     } else {
       const base = Math.min(this.cooldownBaseMs * 2 ** Math.max(0, this.penalty - 1), this.cooldownMaxMs)
@@ -186,7 +171,6 @@ export class AdaptiveLimiter {
     return cooldown
   }
 
-  /** 上游过载（5xx / 408 / 网络错误）：短暂全局降速，不改并发上限。 */
   pause(ms) {
     const wait = Math.max(0, Math.min(Math.floor(Number(ms) || 0), this.maxCooldownMs))
     if (wait === 0) return 0
@@ -196,7 +180,6 @@ export class AdaptiveLimiter {
   }
 }
 
-// ── 账号级注册表（同一宿主进程内跨 loader 共享，让所有请求共用一个限流状态）──
 const registry = new Map()
 
 export function getAccountLimiter(key, options = {}) {

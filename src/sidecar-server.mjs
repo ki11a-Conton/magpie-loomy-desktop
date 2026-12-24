@@ -1,12 +1,3 @@
-// Node sidecar：在 127.0.0.1 随机端口上把 HTTP 请求转发给上游，用 Node 24 自带 fetch(undici/OpenSSL)
-// 发出“桌面端 Electron 主进程 Node fetch”形态的请求（TLS 指纹、HTTP/1.1、头顺序/大小写）。
-// 仅用于原型验证；不属于插件代码。
-//
-// 协议：
-//   POST /fetch  header: x-loomy-bridge-token: <token>, content-type: application/json
-//   body: { url, method, headers: [[name, value], ...], body?: string|null, bodyEncoding?: 'utf8'|'base64', redirect?: 'manual'|'follow'|'error' }
-//   响应：上游 status / headers / 解码后的原始 body 流；
-//        桥自身错误：502 + x-loomy-bridge-error: 1 + JSON { error: { name, message, code } }。
 import http from 'node:http'
 import crypto from 'node:crypto'
 
@@ -94,7 +85,7 @@ const server = http.createServer(async (req, res) => {
     try {
       upstream = await fetch(target.href, {
         method,
-        headers: spec.headers,          // 数组形式：undici 保留显式顺序
+        headers: spec.headers,
         body,
         redirect,
         signal: controller.signal,

@@ -1,16 +1,6 @@
-// Node sidecar 客户端：在 Bun 插件里提供 drop-in fetch，把请求经本机 Node 24 发出。
-// 仅原型；不属于插件代码。
-//
-// 设计要点：
-//  - 懒启动、常驻、空闲退出；Node 不可用/启动失败 → 直接回退 Bun fetch（不改变现有行为）。
-//  - 桥只在 127.0.0.1 随机端口监听，请求需带随机 token。
-//  - 不自动重放“可能已发往上游”的请求（避免重复扣积分）；仅在桥未建立连接时重启一次。
-//  - 保留 AbortSignal、流式响应（SSE）、429 头、二进制的透传。
-//  - 若宿主环境有 HTTP(S)_PROXY/ALL_PROXY，给 Node 子进程加 NODE_USE_ENV_PROXY=1，保持 Bun fetch 现有的 env 代理行为。
 import { spawn, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
-import os from 'node:os'
 import { fileURLToPath } from 'node:url'
 
 const SERVER_PATH = fileURLToPath(new URL('./sidecar-server.mjs', import.meta.url))
@@ -45,10 +35,6 @@ function probeNode(exe, env) {
   } catch { return null }
 }
 
-/**
- * 查找可用的系统 Node。
- * 优先级：LOOMY_DESKTOP_NODE 显式指定（'0'/'off' 禁用）→ PATH → 常见安装目录。
- */
 export function findNodeRuntime({ env = process.env, platform = process.platform } = {}) {
   const override = envGet(env, 'LOOMY_DESKTOP_NODE')
   if (override !== undefined && override !== '') {
@@ -103,20 +89,12 @@ function encodeBody(body) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-/**
- * @param {object} [opts]
- * @param {object} [opts.env]
- * @param {(line:string)=>void} [opts.log]
- * @param {number} [opts.idleMs]
- * @param {typeof fetch} [opts.fallback]   Node 不可用/桥启动失败时的兜底 fetch（默认全局 fetch）
- * @param {boolean} [opts.fallbackOnStartFailure]
- */
 export function createNodeSidecarFetch({ env = process.env, log = () => {}, idleMs = DEFAULT_IDLE_MS, fallback = globalThis.fetch, nodeInfo } = {}) {
   const info = nodeInfo === undefined ? findNodeRuntime({ env }) : nodeInfo
   const available = Boolean(info && info.path)
   const stats = { requests: 0, fallbacks: 0, restarts: 0, bridgeErrors: 0, readyMs: null, totalBridgeMs: 0 }
   let child = null
-  let ready = null       // { port, token, tokenHeader, startedAt }
+  let ready = null
   let starting = null
   let stderrTail = ''
   let closed = false
@@ -161,7 +139,7 @@ export function createNodeSidecarFetch({ env = process.env, log = () => {}, idle
             try {
               const msg = JSON.parse(line)
               if (msg.ready && msg.port && msg.token) { finish(resolve, msg); return }
-            } catch { /* 忽略非 JSON 输出 */ }
+            } catch { }
           }
           if (buffer.length > 65536) buffer = buffer.slice(-4096)
         })
@@ -178,7 +156,6 @@ export function createNodeSidecarFetch({ env = process.env, log = () => {}, idle
       ready = { port: lineReady.port, token: lineReady.token, startedAt: Date.now(), versions: lineReady.versions }
       stats.readyMs = Math.round(performance.now() - t0)
       log(`[loomy-desktop] node sidecar ready (${info.node}, openssl ${info.openssl}, undici ${info.undici}) in ${stats.readyMs}ms on 127.0.0.1:${ready.port}`)
-      // 子进程退出清理；stderr 保留尾部供排错（不打印请求内容）。
       proc.once('exit', (code, signal) => {
         if (child === proc) { child = null; ready = null; starting = null }
         if (code && code !== 0 && !closed) log(`[loomy-desktop] node sidecar exited (code=${code} signal=${signal}) ${stderrTail.slice(-300)}`)
@@ -199,7 +176,6 @@ export function createNodeSidecarFetch({ env = process.env, log = () => {}, idle
       cleaned = true
       outerSignal?.removeEventListener('abort', onAbort)
     }
-    // 关键：headers 到达后监听器仍保留；流中 abort 时 ac.abort() 会关闭到侧车的连接，侧车据此中止上游 fetch。
     const onAbort = () => {
       cleanup()
       ac.abort(outerSignal.reason)
@@ -234,13 +210,11 @@ export function createNodeSidecarFetch({ env = process.env, log = () => {}, idle
         cleanup()
         return new Response(null, { status, statusText: res.statusText, headers })
       }
-      // 透传响应流，并在流结束/取消时移除 abort 监听器。
       const pass = new TransformStream({ flush() { cleanup() }, cancel() { cleanup() } })
       return new Response(res.body.pipeThrough(pass), { status, statusText: res.statusText, headers })
     } catch (error) {
       cleanup()
       if (outerSignal?.aborted) throw outerSignal.reason ?? error
-      // 仅当桥连接本身失败（请求没可能到达上游）时重启重试一次。
       const msg = String(error?.cause?.code || error?.code || error?.message || error)
       const connFailed = /ECONNREFUSED|ECONNRESET|Unable to connect|FailedToOpenSocket|ConnectionRefused|socket connection was closed/i.test(msg) && !error?.bridge && !(error?.code || '').startsWith('BRIDGE_')
       if (connFailed && attempt === 0 && !closed) {
@@ -268,7 +242,6 @@ export function createNodeSidecarFetch({ env = process.env, log = () => {}, idle
       return fallback(input, init)
     }
     let pairs = headerPairs(init.headers)
-    // 不把 hop-by-hop 头交给 Node fetch；其余按原顺序。
     pairs = pairs.filter(([k]) => !HOP_BY_HOP.has(k.toLowerCase()) && !k.toLowerCase().startsWith('x-loomy-bridge-'))
     const payload = {
       url: String(url),
@@ -285,7 +258,6 @@ export function createNodeSidecarFetch({ env = process.env, log = () => {}, idle
       if (url) { try { Object.defineProperty(res, 'url', { value: String(url) }) } catch {} }
       return res
     } catch (error) {
-      // 桥启动失败（Node 不可执行、启动超时等）且尚未发出任何请求：安全回退到 Bun fetch。
       if (!error?.bridge && attemptSafeStartFailure()) {
         if (fallback) {
           stats.fallbacks += 1

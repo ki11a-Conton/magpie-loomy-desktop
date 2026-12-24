@@ -1,12 +1,3 @@
-// 设备证据（Tencent 图灵盾 / DeviceEvidenceService）服务。
-// 按 Loomy 2.0.2 的 DeviceEvidenceService 语义实现（详见仓库外证据 device-evidence-deep-dive.md）：
-//   - silent 采集：requests {silent:true} → 无头/隐藏 Chromium 打开 openUrl（不注入 cookie、不点同意）→ result 轮询 → complete；
-//     只有服务端需要用户同意（403 DEVICE_EVIDENCE_CONSENT_REQUIRED）时，才回退到系统默认浏览器交互式同意；
-//   - headersForGrant：奖励路径（签到等）先用缓存头；没有时触发 silent 并等待（默认 12s，因另起 Chrome 冷启动 5.6-7.9s；桌面端 5s）；
-//   - headers()：单调时钟 + 身份绑定 + remaining/ages 限制 TTL；lead = min(3min + rand*3min, 剩余寿命/2)；
-//   - 403 同意冷却 30 分钟；失败退避 15/30/60/120/300/600s；轮询连续 4 次失败；429 尊重 Retry-After；
-//   - invalidate 会向服务端 cancel；登录模式可复用 requestId/codeVerifier（acceptLogin）。
-// 真实账号实测（2026-12-22）：silent:true + 无头 Chromium 打开 openUrl（无 cookie、无点击）约 4.3-7.7s 后 delivered。
 import { createHash, randomBytes } from 'node:crypto'
 import { WORKSPACE_BASE } from './constants.mjs'
 import { chromiumHeaders } from './desktop-headers.mjs'
@@ -21,18 +12,16 @@ export const SDK_VERSIONS = [
 ]
 export const CONSENT_REQUIRED = 'DEVICE_EVIDENCE_CONSENT_REQUIRED'
 
-// 与桌面端 DeviceEvidenceService 相同的常量（chunk-MYPSKMC3.js 250k 附近）
 export const Pn = 60_000
-export const IDLE_REFRESH_MS = 30 * Pn // fD
-export const LEAD_BASE_MS = 3 * Pn // mD
-export const LEAD_JITTER_MS = 3 * Pn // gD
-export const BACKOFF_MS = [15_000, 30_000, 60_000, 120_000, 300_000, 600_000] // qR
-export const CONSENT_COOLDOWN_MS = 30 * Pn // Cb
-export const CONSENT_FOCUS_SHORTCUT_MS = Pn // yD
-// 桌面端 wD=5s；插件另起无头 Chrome 实测冷启动 5.6-7.9s，因此默认放宽到 12s。
+export const IDLE_REFRESH_MS = 30 * Pn
+export const LEAD_BASE_MS = 3 * Pn
+export const LEAD_JITTER_MS = 3 * Pn
+export const BACKOFF_MS = [15_000, 30_000, 60_000, 120_000, 300_000, 600_000]
+export const CONSENT_COOLDOWN_MS = 30 * Pn
+export const CONSENT_FOCUS_SHORTCUT_MS = Pn
 export const GRANT_WAIT_MS = 12_000
 export const MAX_TTL_MS = 1680 * 1000
-export const MAX_POLL_ERRORS = 3 // 桌面端：++l>3 抛错（第 4 次连续失败）
+export const MAX_POLL_ERRORS = 3
 export const WINDOW_TIMEOUT_MS = 30_000
 export const SILENT_TIMEOUT_MS = 60_000
 export const FOREGROUND_TIMEOUT_MS = 300_000
@@ -49,7 +38,6 @@ const REASON_CODE_RE = /^[A-Z][A-Z0-9_]{0,79}$/
 const sha256Base64url = (s) => createHash('sha256').update(s).digest('base64url')
 const sha256Hex = (s) => createHash('sha256').update(s).digest('hex')
 const token43 = () => randomBytes(32).toString('base64url')
-// 注意：插件 src/util.mjs 的 sleep 用了 unref，直接 await 可能导致脚本/短命进程提前退出；实现里用 ref 的定时器。
 const sleep = (ms, signal) => new Promise((resolve, reject) => {
   if (signal?.aborted) { reject(signal.reason ?? new DOMException('Aborted', 'AbortError')); return }
   const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve() }, Math.max(0, ms))
@@ -69,7 +57,6 @@ export class EvidenceHttpError extends Error {
   }
 }
 
-/** 桌面端 SD() 的等价校验：origin/路径 + 唯一 query request_id + hash launch_ticket（均 43 位）。 */
 export function validateEvidenceUrl(openUrl, baseUrl, requestId) {
   let url
   try { url = new URL(String(openUrl)) } catch { throw new Error('设备证据打开地址无效') }
@@ -91,16 +78,6 @@ export function validateEvidenceUrl(openUrl, baseUrl, requestId) {
 }
 
 export class EvidenceManager {
-  /**
-   * @param {object} deps
-   * @param {typeof fetch} [deps.fetchImpl] 用于 device-evidence API 的 fetch（可注入 mock）；默认带 Cookie/Origin。
-   * @param {Function|null} [deps.launchSilent] 打开无头/隐藏浏览器窗口；默认用本机 Chrome 无头模式（可用 env 关闭）。
-   * @param {(url:string) => Promise<void>} [deps.openInteractive] 打开用户默认浏览器（桌面端 openExternal）。
-   * @param {string} [deps.baseUrl]
-   * @param {() => number} [deps.now]
-   * @param {() => number} [deps.monotonic]
-   * @param {() => number} [deps.random]
-   */
   constructor({
     fetchImpl = fetch,
     launchSilent,
@@ -122,7 +99,6 @@ export class EvidenceManager {
     onChange = () => {},
     log = () => {},
   } = {}) {
-    // 默认依赖：silent 用无头/隐藏 Chrome；交互式用系统默认浏览器打开官方证据页（桌面端 openExternal）。
     const manualEvidence = String(env?.LOOMY_DESKTOP_EVIDENCE_MANUAL ?? '0') === '1'
     const silentOff = String(env?.LOOMY_DESKTOP_EVIDENCE_SILENT ?? '1') === '0'
     if (launchSilent === undefined) {
@@ -143,7 +119,7 @@ export class EvidenceManager {
     if (openInteractive === undefined) {
       openInteractive = async (url) => {
         log(`[loomy-desktop] 设备证据页：${url}`)
-        if (!manualEvidence) { try { openInDefaultBrowser(url) } catch { /* ignore */ } }
+        if (!manualEvidence) { try { openInDefaultBrowser(url) } catch { } }
       }
     }
     let parsed
@@ -171,10 +147,9 @@ export class EvidenceManager {
     this.waiters = new Set()
     this.closed = false
     this.lastRenewal = null
-    this.confirmInstalled = false // 占位：桌面端还负责安装归因确认，与本状态机无关
+    this.confirmInstalled = false
   }
 
-  // ── 身份 / 状态 ────────────────────────────────────────────────────────
   context(auth) {
     return { userId: auth?.userId || '', generation: auth?.generation ?? 0, busy: Boolean(auth?.busy) }
   }
@@ -211,7 +186,7 @@ export class EvidenceManager {
   publish(state, auth = this.pending?.auth) {
     this.state = state
     this.status = this.view(auth)
-    try { this.onChange(this.status) } catch { /* ignore */ }
+    try { this.onChange(this.status) } catch { }
     for (const waiter of [...this.waiters]) waiter()
     return this.status
   }
@@ -222,7 +197,6 @@ export class EvidenceManager {
     return this.status
   }
 
-  // ── 缓存 / TTL ─────────────────────────────────────────────────────────
   headers(auth) {
     const t = this.cache
     if (!t) return getSpoofEvidenceHeaders(auth)
@@ -244,7 +218,6 @@ export class EvidenceManager {
     this.cache = null
     const retryAfterUntil = this.backoff?.retryAfterUntil
     const n = this.monotonic()
-    // 桌面端：只保留“服务端明确 retry-after”的退避，其它失败退避清零。
     this.backoff = retryAfterUntil > n ? { userId: this.backoff.userId, failures: 0, until: retryAfterUntil, retryAfterUntil } : null
     if (refresh && this.block?.reason === 'consent_required') this.block.retryAt = -Infinity
     const pending = this.pending
@@ -252,7 +225,6 @@ export class EvidenceManager {
     pending?.controller?.abort()
     this.publish('empty', pending?.auth)
     if (pending?.requestId) {
-      // 取消请求不受旧 signal 限制；用新的 AbortController（桌面端同款，login 模式同样 cancel）。
       this.post(pending.auth, 'cancel', { requestId: pending.requestId, codeVerifier: pending.verifier }, new AbortController().signal).catch(() => {})
     }
   }
@@ -272,7 +244,6 @@ export class EvidenceManager {
     return this.publish('withdrawn', auth)
   }
 
-  // ── 活动 / 同意冷却 ────────────────────────────────────────────────────
   noteExecution() {
     this.lastExecution = this.monotonic()
   }
@@ -289,10 +260,6 @@ export class EvidenceManager {
     return this.headers(auth)
   }
 
-  /**
-   * 模型请求触发的后台预热/续期（对应桌面端 noteExecution/prewarm）。
-   * LOOMY_DESKTOP_AUTO_EVIDENCE=0 时不启动 silent；没有 silent 能力（无 Chrome 或手动模式）时只使用缓存。
-   */
   kick(auth) {
     if (!this.autoEvidence || this.closed || !this.launchSilent) return
     try {
@@ -305,19 +272,17 @@ export class EvidenceManager {
       this.noteExecution()
       if (current['X-Loomy-Device-Token'] && this.cache && this.monotonic() < this.cache.renewAt) return
       this.refresh(auth)
-    } catch { /* 预热失败不阻塞请求 */ }
+    } catch { }
   }
 
-  /** 交互式（前台）采集：打开系统默认浏览器证据页并等待（仅手动签到/用户主动时使用）。 */
   async ensureInteractive(auth, { timeoutMs = this.foregroundTimeoutMs } = {}) {
     try {
       const job = this.start(auth)
       await Promise.race([job, sleep(Math.min(timeoutMs, this.foregroundTimeoutMs))])
-    } catch { /* 返回当前缓存（可能为空） */ }
+    } catch { }
     return this.headers(auth)
   }
 
-  /** 兼容旧接口：优先 silent（headersForGrant）；拿不到且有交互式能力时再开浏览器。 */
   async ensure(auth, { signal, timeoutMs = 150_000 } = {}) {
     let h = {}
     try { h = await this.headersForGrant(auth, { timeoutMs: Math.min(12_000, Math.max(0, timeoutMs)) }) } catch { h = {} }
@@ -326,11 +291,10 @@ export class EvidenceManager {
     try {
       const job = this.start(auth)
       await Promise.race([job, sleep(Math.min(timeoutMs, this.foregroundTimeoutMs), signal)])
-    } catch { /* ignore */ }
+    } catch { }
     return this.headersFor(auth)
   }
 
-  // ── 奖励路径：headersForGrant（桌面端 wD=5s；插件默认 12s 以容纳无头 Chrome 冷启动） ──
   async headersForGrant(auth, { timeoutMs = this.grantWaitMs } = {}) {
     try {
       const r = this.headers(auth)
@@ -366,7 +330,6 @@ export class EvidenceManager {
     })
   }
 
-  // ── 触发：silent 后台刷新 / 交互式前台采集 / 登录后的证据轮询 ───────────
   refresh(auth) {
     if (this.closed || !this.launchSilent || this.pending) return Promise.resolve(this.status)
     let ident
@@ -389,7 +352,6 @@ export class EvidenceManager {
     return p.job
   }
 
-  /** 登录响应里带 deviceEvidence.requestId 时：不重新 requests，直接轮询 result。 */
   acceptLogin(auth, { requestId, codeVerifier } = {}) {
     if (!TOKEN43.test(String(requestId || '')) || !TOKEN43.test(String(codeVerifier || ''))) return
     let ident
@@ -406,7 +368,6 @@ export class EvidenceManager {
     p.controller.signal.throwIfAborted()
   }
 
-  // ── 核心状态机 ─────────────────────────────────────────────────────────
   async acquire(auth, p) {
     const silent = p.mode === 'silent'
     const needsRequests = p.mode !== 'login'
@@ -477,10 +438,8 @@ export class EvidenceManager {
           if (deadline <= h) throw new Error('旧设备资料不能续期')
           for (const [k, v] of this.ages) if (this.now() - v.seenAt > 3_600_000) this.ages.delete(k)
           this.ages.set(hash, { deadline, seenAt: this.now() })
-          // 关键差异：lead 上限是“剩余寿命的一半”（桌面端），不是固定 3-5 分钟。
           const lead = Math.min(LEAD_BASE_MS + this.random() * LEAD_JITTER_MS, (deadline - h) / 2)
           this.cache = { token: d.deviceToken, identity: p.identity, deadline, lead, receivedMono: h, receivedWall: this.now(), renewAt: deadline - lead }
-          // LOOMY_SPOOF=1：把服务端签发的 token 持久化到该账号 spoof profile（TTL 绑定 generation+deviceId，跨进程可复用）。
           if (isSpoofEnabled() && auth?.userId) {
             try {
               injectSpoofDeviceToken(auth.userId, {
@@ -489,13 +448,13 @@ export class EvidenceManager {
                 consentVersion: d.consentVersion,
                 sdkVersion: d.sdkVersion,
               })
-            } catch { /* 写回失败不影响当前缓存 */ }
+            } catch { }
           }
           this.block = null
           this.backoff = null
           this.publish('ready', auth)
           if (silent) this.report(p, 'delivered')
-          try { windowHandle?.close?.() } catch { /* ignore */ }
+          try { windowHandle?.close?.() } catch { }
           windowHandle = null
           await this.post(auth, 'complete', { requestId: p.requestId, codeVerifier: p.verifier, completionToken: d.completionToken }, signal).catch(() => {})
           return this.status
@@ -518,7 +477,7 @@ export class EvidenceManager {
       if (this.pending === p) this.publish('failed', auth)
       return this.status
     } finally {
-      try { windowHandle?.close?.() } catch { /* ignore */ }
+      try { windowHandle?.close?.() } catch { }
       if (this.pending === p) this.pending = null
     }
   }
@@ -529,12 +488,11 @@ export class EvidenceManager {
       return this.status
     }
     let ident = ''
-    try { ident = this.identity(auth) } catch { /* ignore */ }
+    try { ident = this.identity(auth) } catch { }
     if (ident !== p.identity) return this.report(p, 'superseded'), this.status
     this.headers(auth)
     const c = this.monotonic()
     const ctx = this.context(auth)
-    // 403 DEVICE_EVIDENCE_CONSENT_REQUIRED：本地 30 分钟冷却（主窗口 focus 可缩到 60s）。
     if (error?.status === 403 && error?.code === CONSENT_REQUIRED) {
       this.block = { reason: 'consent_required', userId: ctx.userId, generation: ctx.generation, at: c, retryAt: c + CONSENT_COOLDOWN_MS }
       this.report(p, 'consent_required', { delayMs: CONSENT_COOLDOWN_MS })
@@ -556,13 +514,12 @@ export class EvidenceManager {
   report(p, outcome, extra = {}) {
     const payload = { outcome, durationMs: Math.max(0, Math.round(this.monotonic() - p.started)), ...extra }
     this.lastRenewal = payload
-    try { this.onRenewal(payload) } catch { /* ignore */ }
+    try { this.onRenewal(payload) } catch { }
     return payload
   }
 
   async post(auth, op, body, signal) {
     const base = this.baseFor(auth)
-    // 桌面端 DeviceEvidenceService 走 Chromium session.fetch：带 Loomy UA / Sec-Fetch / Cookie / Origin；无 X-Loomy-Client。
     const headers = chromiumHeaders({
       Accept: 'application/json',
       'Content-Type': 'application/json',
@@ -585,7 +542,7 @@ export class EvidenceManager {
       throw new EvidenceHttpError(`设备资料请求失败：${error?.message ?? error}`, {})
     }
     if (response.status === 429) {
-      try { await response.body?.cancel() } catch { /* ignore */ }
+      try { await response.body?.cancel() } catch { }
       const raw = response.headers.get('retry-after') || ''
       const seconds = /^\d+$/.test(raw) ? Number(raw) * 1000 : Date.parse(raw) - this.now()
       const retryAfterMs = Math.max(2_000, Number.isFinite(seconds) ? seconds : 60_000)

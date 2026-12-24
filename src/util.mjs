@@ -1,4 +1,3 @@
-// 通用小工具：base64url、哈希、时间、请求体读取、重试等待。
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 
 export const randomUuid = () => randomUUID()
@@ -59,18 +58,15 @@ export function sleep(ms, signal) {
   })
 }
 
-/** Asia/Shanghai 的 YYYY-MM-DD（桌面端 businessDateNow 同款）。 */
 export function beijingDateString(date = new Date()) {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(date)
 }
 
-/** 下一个北京时间 0 点的 ISO 时刻（每日积分重置点）。 */
 export function nextBeijingMidnightIso(now = Date.now()) {
   const bj = new Date(now + 8 * 3600_000)
   return new Date(Date.UTC(bj.getUTCFullYear(), bj.getUTCMonth(), bj.getUTCDate() + 1) - 8 * 3600_000).toISOString()
 }
 
-/** 解析 Retry-After：秒数或 HTTP 日期。 */
 export function parseRetryAfterMs(header) {
   if (typeof header !== 'string' || header.trim() === '') return null
   const value = header.trim()
@@ -79,7 +75,6 @@ export function parseRetryAfterMs(header) {
   return Number.isFinite(at) ? Math.max(0, at - Date.now()) : null
 }
 
-/** 归一化 Headers 来源（Headers / 普通对象 / 数组）。 */
 export function toHeaders(input) {
   if (input instanceof Headers) return new Headers(input)
   if (Array.isArray(input)) return new Headers(input)
@@ -93,10 +88,6 @@ export function toHeaders(input) {
   return headers
 }
 
-/**
- * 读取 loader.fetch 的入参：可能是 Request，也可能是 URL 字符串 + init。
- * 返回统一结构：bodyText（文本，模型 JSON 用）与 bodyBytes（原始字节，multipart 图片改图用）。
- */
 export async function readIncomingRequest(input, init = {}) {
   const url = typeof input === 'string'
     ? input
@@ -132,7 +123,6 @@ export async function readIncomingRequest(input, init = {}) {
     bodyBytes = new Uint8Array(rawBody.buffer, rawBody.byteOffset, rawBody.byteLength)
     bodyText = new TextDecoder().decode(bodyBytes)
   } else if ((typeof FormData !== 'undefined' && rawBody instanceof FormData) || rawBody instanceof URLSearchParams || rawBody instanceof Blob) {
-    // FormData/Blob 需要序列化出 boundary；用 Request 生成原始字节与 Content-Type。
     try {
       const serialized = new Request('http://local.invalid/body', { method: 'POST', body: rawBody })
       bodyBytes = new Uint8Array(await serialized.arrayBuffer())
@@ -149,7 +139,6 @@ export async function readIncomingRequest(input, init = {}) {
   return { url, method, headers, bodyText, bodyBytes, bodyContentType, signal }
 }
 
-/** OpenAI usage.points_consumed → usage.credit（magpie 只认 usage.credit）。 */
 export function applyPointsCredit(usage) {
   if (!isPlainObject(usage)) return false
   const raw = usage.points_consumed

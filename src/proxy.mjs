@@ -1,11 +1,3 @@
-// 模型反代核心：chat / images / videos。
-//  - 双头认证（Authorization: Bearer + token），与桌面端/社区实测一致
-//  - 风控头：X-Loomy-Client、X-Loomy-Device-ID、X-Loomy-Request-Purpose、traceparent、ChatId/TurnId/MsgId
-//  - 设备证据头（可用时附带；无可用证据时后台按需采集）
-//  - 提示词清洗 + body 白名单
-//  - 上游限流自适应：正常情况下不限速；429/限流信封时排队 + 冷却（尊重 Retry-After）+ 降并发，成功后恢复
-//  - 上游请求体 ~3 MiB 上限：主动 413（让宿主压缩上下文）；把网关的误导性 400 改写为 413
-//  - SSE 流式透传，并把 usage.points_consumed 映射为 usage.credit
 import {
   AUTH_ERROR_CODE,
   CLIENT_HEADER,
@@ -25,7 +17,6 @@ import {
   UPSTREAM_FAULT_TEXT,
 } from './constants.mjs'
 import {
-  LoomyApiError,
   authBlockedResponse,
   clipErrorDetail,
   parseLegacyEnvelope,
@@ -62,7 +53,6 @@ const CONVERSATION_HEADERS = [
   'x-conversation-id',
 ]
 
-/** 会话头 → 稳定的 UUID v4 形态 ChatId（同一会话 + 同一账号恒定，不暴露原 ID）。 */
 export function chatIdOf(auth, headers, loneChats) {
   const who = String(auth?.userId || auth?.accountId || auth?.access || '')
   let named = ''
@@ -89,13 +79,6 @@ export function traceparent() {
   return `00-${randomHex(16)}-${randomHex(8)}-01`
 }
 
-/**
- * 按端点族组装模型请求头（对齐桌面端 2.0.2 各 service 的真实头集合）：
- *   chat           : Node 默认 + Authorization + Client + Kernel + Request-Id + traceparent + TurnId/ChatId/MsgId + Device-ID + evidence（+ purpose，如有）
- *   images         : Node 默认 + Authorization + Client + Request-Purpose(image_generate) + Device-ID + evidence；无 Kernel/Request-Id/traceparent
- *   videos-create  : Node 默认 + Authorization + Client + Idempotency-Key + evidence；无 purpose/Kernel/Request-Id/traceparent/Device-ID
- *   videos-get     : 仅 Node 默认 + Authorization + Client；无 body 头、证据、purpose、Device-ID
- */
 export function modelHeaders({
   auth,
   token,
@@ -121,7 +104,6 @@ export function modelHeaders({
     app['X-Loomy-Request-Id'] = requestId
     if (device) app['X-Loomy-Device-ID'] = device
     if (purpose) app['X-Loomy-Request-Purpose'] = purpose
-    // 真实桌面端 2.0.2：traceparent parent-id = random8 + native mark8（纯 JS 复刻，见 client-mark.mjs）。
     app.traceparent = traceparentValue || traceparent()
     app.TurnId = turnId || randomUuid()
     if (chatId) app.ChatId = chatId
@@ -140,10 +122,7 @@ export function modelHeaders({
     if (msgId) app.MsgId = msgId
     Object.assign(app, evidenceHeaders)
   }
-  // extra（例如 Idempotency-Key）最后合并，可覆盖/补充。
   Object.assign(app, extra)
-  // 线上头对齐：模型请求走 Electron 主进程 Node fetch(undici)，wire 头为显式头 + Node 默认头：
-  //   accept: */*  accept-language: *  sec-fetch-mode: cors  user-agent: node  accept-encoding: gzip, deflate
   const headers = { ...nodeFetchHeaders(app) }
   if (accept && accept !== '*/*') headers.Accept = accept
   return headers
@@ -167,7 +146,6 @@ function isOverloadStatus(status) {
   return status === 408 || status === 500 || status === 502 || status === 503 || status === 504 || status === 521 || status === 522 || status === 524
 }
 
-/** 从响应头取 Retry-After（支持秒 / HTTP 日期 / retry-after-ms）。 */
 export function retryAfterMsOf(response) {
   const headers = response?.headers
   if (!headers) return null
@@ -179,16 +157,12 @@ export function retryAfterMsOf(response) {
 }
 
 const RATE_LIMIT_CODE_RE = /^(?:429|RATE_LIMITED|RATE_LIMIT(?:_[A-Z0-9]+)?|ACCOUNT_RATE_LIMITED|REQUEST_BUDGET|TOO_MANY_REQUESTS|THROTTLED)$/i
-// 官方错误文案示例：「每分钟请求次数达到上限，请降低请求频率后重试」「每分钟 token 用量达到上限…」「并发请求数达到上限…」「当日请求用量达到上限…」
 const RATE_LIMIT_TEXT_RE = /(?:请求|操作|调用|访问)?(?:过于)?频繁|限流|too many requests|rate[\s_-]?limit|throttl|每分钟[^。；;]{0,24}(?:请求|token|用量|次数)|并发(?:请求)?(?:数)?[^。；;]{0,20}(?:上限|超限)|(?:请求|调用|访问)(?:次数|用量)?[^。；;]{0,20}(?:达到|超过)上限|请求频率|当日[^。；;]{0,20}(?:上限|用尽)|今日免费|免费次数|明日再试|明天再试/i
-// 免费模型每日额度用尽（例如 qwen3.8-flash 免费：今日免费次数已用完，请明天再试）。
-// 这不是短时限流：不能按 Retry-After 反复重试/整账号冷却，否则会把同账号的付费模型一起卡住。
 const DAILY_FREE_QUOTA_TEXT_RE = /今日免费|免费次数已用完|明日再试|明天再试/i
 export function isDailyFreeQuotaText(text) {
   return DAILY_FREE_QUOTA_TEXT_RE.test(String(text ?? ''))
 }
 
-/** 从 JSON 正文识别限流信封（有些网关用 HTTP 200 + 业务码/文案表示限流）。 */
 export function rateLimitSignalFromText(text) {
   const payload = safeJsonParse(text)
   if (!isPlainObject(payload)) return null
@@ -204,10 +178,6 @@ export function rateLimitSignalFromText(text) {
   }
 }
 
-/**
- * 窥探响应里的登录失效 / 限流信号（只在非 SSE 的 JSON 上 clone；大响应跳过）。
- * @returns {Promise<{authDead: boolean, rateLimit: object|null}>}
- */
 export async function peekJsonSignals(response) {
   const out = { authDead: response.status === 401, rateLimit: null }
   if (response.status >= 500) return out
@@ -231,12 +201,10 @@ export async function peekJsonSignals(response) {
   return out
 }
 
-/** 响应是否为登录失效（保留旧导出；只在 JSON/401 上判断，绝不 clone SSE 流）。 */
 export async function looksAuthDead(response) {
   return (await peekJsonSignals(response)).authDead
 }
 
-/** Loomy 单请求 ~3 MiB 上限：主动 413，让宿主压缩上下文后重试。 */
 export function bodyTooLargeResponse(bytes, vendorSaid = '') {
   const mb = (bytes / 1048576).toFixed(2)
   const message = `请求体过大：${bytes} 字节（${mb} MB），超过 Loomy 单次请求约 3 MB 的上限。请压缩上下文（去掉旧的图片、超长工具结果或文件内容）后再试。${vendorSaid ? ` Loomy 原话：${vendorSaid}` : ''}`
@@ -245,7 +213,6 @@ export function bodyTooLargeResponse(bytes, vendorSaid = '') {
   return response
 }
 
-/** 网关对超限请求会回 HTTP 400 + 「请求有误，请重试；若多次出现请更新应用版本」；按 413 重新表述。 */
 export function mapSizeRefusal(status, text, requestBytes) {
   if (![400, 413, 422].includes(status)) return null
   if (!LOOMY_SIZE_REFUSAL_TEXT.test(String(text ?? ''))) return null
@@ -253,7 +220,6 @@ export function mapSizeRefusal(status, text, requestBytes) {
   return bodyTooLargeResponse(requestBytes, messageFromText(String(text ?? '')))
 }
 
-/** OpenAI 流式：把带 usage 的 data 帧加上 usage.credit，其余字节原样透传。 */
 export function streamWithPoints(response) {
   if (!response.body) return response
   const reader = response.body.getReader()
@@ -298,13 +264,13 @@ export function streamWithPoints(response) {
         if (buffer) flushBlock(buffer, '')
         controller.close()
       } catch (error) {
-        try { controller.error(error) } catch { /* consumer gone */ }
+        try { controller.error(error) } catch { }
       } finally {
-        try { reader.releaseLock() } catch { /* ignore */ }
+        try { reader.releaseLock() } catch { }
       }
     },
     cancel(reason) {
-      try { reader.cancel(reason) } catch { /* ignore */ }
+      try { reader.cancel(reason) } catch { }
     },
   })
   const headers = new Headers(response.headers)
@@ -339,11 +305,9 @@ function messageFromText(text) {
   return ''
 }
 
-// 代理自己生成的错误响应（连接失败/续期失败/登录失效）带一个内部标记；
-// 上层 handler 识别后原样返回，不再当成上游正文二次映射。
 const LOCAL_MARK = 'x-loomy-local-error'
 function markLocal(response) {
-  try { response.headers.set(LOCAL_MARK, '1') } catch { /* ignore */ }
+  try { response.headers.set(LOCAL_MARK, '1') } catch { }
   return response
 }
 function takeLocal(response) {
@@ -378,7 +342,6 @@ function errorFromEnvelopeText(status, text) {
   return { response: providerErrorResponse(502, `Loomy 返回了无法识别的内容（HTTP ${status}）：${clipText(text, 200) || '空'}`) }
 }
 
-// ── 视频请求/任务形状（照抄社区与桌面端实测） ─────────────────────────────
 
 const VIDEO_SIZES = { '720p': '720p', '1280x720': '1280x720', '16:9': '720p', '1080p': '1080p', '1920x1080': '1920x1080' }
 const VIDEO_LIMITED_720P = /(?:^|[^a-z])(?:fast|mini|flash)(?:[^a-z]|$)/i
@@ -453,21 +416,11 @@ export function isPublicHttps(href) {
   return true
 }
 
-/**
- * 创建模型反代 fetch。
- * @param {object} deps
- * @param {() => Promise<object>} deps.getAuth
- * @param {import('./session.mjs').SessionManager} deps.sessions
- * @param {import('./evidence.mjs').EvidenceManager} [deps.evidence]
- * @param {typeof fetch} [deps.fetchImpl]
- */
 export function createModelFetch({
   getAuth,
   sessions,
   evidence = null,
   fetchImpl = fetch,
-  // 模型网关请求可用独立 transport（例如 Node sidecar：TLS 指纹/头序更像桌面端 Node fetch）；
-  // 目录、视频重定向下载等仍用 fetchImpl（Bun），不误送到 Node 栈。
   gatewayFetch = fetchImpl,
   log = () => {},
   env = process.env,
@@ -476,10 +429,8 @@ export function createModelFetch({
   const loneChats = new Map()
   const promptClean = String(env.LOOMY_DESKTOP_PROMPT_CLEAN ?? '1') !== '0'
   const clientMark = String(env.LOOMY_DESKTOP_CLIENT_MARK ?? '1') !== '0'
-  // 配额破解：免费通道（/free/assistant/completion，0 积分）。
   const freeFallback = String(env.LOOMY_DESKTOP_FREE_FALLBACK ?? '1') !== '0'
   const freeOnly = String(env.LOOMY_DESKTOP_FREE_ONLY ?? '0') === '1'
-  // 免费 purpose 自 2026-12-24 起被上游下线。默认明确报错；显式设置 =1 才允许静默回退到 legacy 免费补全。
   const allowLegacyFreeFallback = String(env.LOOMY_DESKTOP_FREE_LEGACY_FALLBACK ?? '0') === '1'
   const envInt = (name, fallback) => {
     const n = Number(env?.[name])
@@ -504,11 +455,8 @@ export function createModelFetch({
     return sessions.ensureModelSession(auth, {})
   }
 
-  /** 发送前组装：限流自适应排队 + 认证 + 证据头 + 429/5xx/网络重试 + 401/100002 续期重放一次。 */
   async function sendAuthorized({ authRef, url, method, body, purpose, chat = false, profile = 'chat', headersExtra = {}, accept, signal, label, skipEvidence = false }) {
     const limiter = getAccountLimiter(limiterKeyOf(authRef), limiterSettings)
-    // 桌面端 createCoreFetch 只对 **POST + gU 白名单路径** 附设备证据（缓存、不等待）并 noteExecution；
-    // 视频任务查询/内容 GET、models、cancel 等不带证据、也不触发采集。
     const relativeModelPath = modelPathOf(pathNameOf(url))
     const evidenceEligible = !skipEvidence && String(method || '').toUpperCase() === 'POST' && MODEL_EVIDENCE_PATHS.some((pattern) => pattern.test(relativeModelPath))
     let auth = authRef
@@ -527,10 +475,8 @@ export function createModelFetch({
       let evidenceHeaders = {}
       if (evidence && evidenceEligible) {
         evidenceHeaders = evidence.headersFor ? evidence.headersFor(auth) : {}
-        // 触发 silent 预热/续期（受 LOOMY_DESKTOP_AUTO_EVIDENCE 控制；不会弹可见浏览器）。
-        try { if (evidence.kick) evidence.kick(auth) } catch { /* 证据采集不影响请求 */ }
+        try { if (evidence.kick) evidence.kick(auth) } catch { }
       }
-      // 仅 chat 走 model proxy / coreFetch 的 traceparent+mark；images/videos 桌面端不带 Kernel/Request-Id/traceparent。
       const signedTrace = clientMark && profile === 'chat'
         ? signedTraceparent({ method, url, body, session: auth.access, contentType: 'application/json' })
         : null
@@ -579,20 +525,17 @@ export function createModelFetch({
         continue
       }
       release()
-      // 桌面端用响应 Date 头维护时钟偏移（+500ms），供后续 mark 的分钟数使用。
-      try { observeServerDate(response.headers.get('date')) } catch { /* ignore */ }
+      try { observeServerDate(response.headers.get('date')) } catch { }
 
-      // 分类：429 / 限流信封 / 过载 5xx / 登录失效 / 正常
       let peek
       if (response.status === 429) {
         let text = ''
-        try { text = await response.clone().text() } catch { /* ignore */ }
+        try { text = await response.clone().text() } catch { }
         peek = {
           authDead: false,
           rateLimit: rateLimitSignalFromText(text) ?? { code: '429', message: clipText(text, 200), retryAfterMs: null },
         }
       } else if (response.status === 401) {
-        // 401 也可能是限流信封（ACCOUNT_RATE_LIMITED 等）；先窥探 JSON，再决定限流 vs 认证失效。
         peek = await peekJsonSignals(response)
         if (!peek.rateLimit) peek.authDead = true
       } else if (isOverloadStatus(response.status)) {
@@ -602,14 +545,13 @@ export function createModelFetch({
       }
 
       if (peek.rateLimit) {
-        // 免费模型的每日免费次数用尽：直接返回明确错误，不重试、不进账号级限流器、也不返回 429（避免 magpie 把整个账号标记为 quota rest，连带封住付费模型）。
         if (isDailyFreeQuotaText(peek.rateLimit.message)) {
-          try { await response.body?.cancel?.() } catch { /* ignore */ }
+          try { await response.body?.cancel?.() } catch { }
           const why = messageFromText(peek.rateLimit.message) || '今日免费次数已用完，请明天再试'
           const res = providerErrorResponse(400, `Loomy 免费模型：${why}（北京时间 0 点重置；其它模型/账号不受影响）`, { code: 'loomy_free_calls_exhausted' })
           return { response: markLocal(res) }
         }
-        try { await response.body?.cancel?.() } catch { /* ignore */ }
+        try { await response.body?.cancel?.() } catch { }
         let retryAfter = retryAfterMsOf(response)
         if ((retryAfter === null || retryAfter <= 0) && peek.rateLimit.retryAfterMs) retryAfter = peek.rateLimit.retryAfterMs
         const cooldown = limiter.onRateLimited({ retryAfterMs: retryAfter })
@@ -635,7 +577,7 @@ export function createModelFetch({
         const delay = retryAfter !== null && retryAfter > 0
           ? Math.min(retryAfter, 30_000)
           : Math.min(300 * 2 ** overloadRetries + Math.floor(Math.random() * 200), 4000)
-        try { await response.body?.cancel?.() } catch { /* ignore */ }
+        try { await response.body?.cancel?.() } catch { }
         overloadRetries += 1
         if (overloadRetries > maxOverloadRetries) {
           return { response: markLocal(upstreamFaultResponse(response.status, `上游过载，已重试 ${overloadRetries - 1} 次`)) }
@@ -647,7 +589,7 @@ export function createModelFetch({
       }
 
       if (peek.authDead) {
-        try { await response.body?.cancel?.() } catch { /* ignore */ }
+        try { await response.body?.cancel?.() } catch { }
         if (authRetried === 0) {
           authRetried += 1
           try {
@@ -666,10 +608,6 @@ export function createModelFetch({
     }
   }
 
-  /**
-   * 免费通道回答：把 chat messages 交给 /free/assistant/completion 分段续写（0 积分）。
-   * failHard=false 时失败返回 null（调用方保留原始错误）；failHard=true 返回 502 错误响应。
-   */
   async function freeAnswer({ auth, body, stream, failHard = false, fallback = false, signal }) {
     const result = await freeChat({
       session: auth?.access,
@@ -690,7 +628,6 @@ export function createModelFetch({
     return freeChatResponse({ content: result.content, usage: result.usage, stream, model: FREE_MODEL_ID, created: result.created, fallback })
   }
 
-  /** 给免费 purpose 响应打标（可同时标记为配额回退）。 */
   function tagFreeResponse(response, purpose, fallback = false) {
     const headers = new Headers(response.headers)
     headers.set('x-loomy-free-channel', '1')
@@ -700,10 +637,6 @@ export function createModelFetch({
     return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
   }
 
-  /**
-   * 0 积分 purpose 全量 chat（assistant.completion → spark-x2.6）：普通模型配额耗尽时回退。
-   * 成功返回打标响应；失败返回 null（调用方继续回退 legacy 免费补全或返回原错误）。
-   */
   async function freePurposeAnswer({ auth, body, signal, fallback = true }) {
     const route = FREE_PURPOSE_ROUTES[FREE_MODEL_ID]
     const base = String(auth?.modelBaseUrl || MODEL_BASE).replace(/\/+$/, '')
@@ -722,7 +655,7 @@ export function createModelFetch({
     const local = takeLocal(response)
     if (local) return null
     if (!response.ok) {
-      try { await response.body?.cancel?.() } catch { /* ignore */ }
+      try { await response.body?.cancel?.() } catch { }
       return null
     }
     const contentType = String(response.headers.get('content-type') ?? '').toLowerCase()
@@ -760,10 +693,6 @@ export function createModelFetch({
     } catch (error) {
       return providerErrorResponse(400, clipErrorDetail(error))
     }
-    // 免费 purpose 路由（0 积分全量 chat）：
-    //  - loomy-free       → assistant.completion → spark-x2.6
-    //  - loomy-free-qwen  → assistant.asr-correct → qwen3.8-flash
-    // 支持带 provider 前缀（loomy-desktop/loomy-free）；LOOMY_DESKTOP_FREE_ONLY=1 时普通模型也走该通道。
     const incomingModel = String(cleaned.body.model || '')
     const bareModel = incomingModel.includes('/') ? incomingModel.slice(incomingModel.lastIndexOf('/') + 1) : incomingModel
     let freeRoute = FREE_PURPOSE_ROUTES[bareModel] || null
@@ -783,7 +712,6 @@ export function createModelFetch({
       url: `${base}/chat/completions`,
       method: 'POST',
       body: payloadText,
-      // 普通 chat 不带 purpose；免费虚拟模型使用对应 0 积分 purpose（服务端按 purpose 强制路由）。
       purpose: freeRoute ? freeRoute.purpose : '',
       chat: true,
       skipEvidence: Boolean(freeRoute),
@@ -795,18 +723,13 @@ export function createModelFetch({
     if (localChat) return localChat
     if (!response.ok) {
       let text = ''
-      try { text = await response.text() } catch { /* ignore */ }
+      try { text = await response.text() } catch { }
       if (response.status === 401 || authDeadFromEnvelopeText(text)) {
         const why = messageFromText(text)
         return signInExpiredResponse(why ? `Loomy 登录态已失效：${clipText(why, 160)}` : undefined)
       }
       const sizeMapped = mapSizeRefusal(response.status, text, requestBytes)
       if (sizeMapped) return sizeMapped
-      // 免费 purpose 直接调用失败（非登录失效）。
-      // 2026-12-24 起上游把免费 purpose 下线：assistant.asr-correct / pet.comment → 400「该功能用途已下线」；
-      // assistant.completion → 400「输入补全请使用专用接口」。
-      // 用户显式选中的免费模型（loomy-free / loomy-free-qwen）不要静默降级成 spark 的 legacy 短补全（会让人误以为
-      // 还是原模型）；改为明确报错并说明原因 + 指明回退路径。普通模型的 402 配额回退仍走 legacy 补全（见下）。
       if (freeRoute) {
         const why = messageFromText(text) || text.slice(0, 200)
         const legacyHint = bareModel === FREE_QWEN_MODEL_ID
@@ -830,7 +753,6 @@ export function createModelFetch({
           return legacy
         }
       }
-      // 配额耗尽（402 / POINTS_* / 积分不足）：先回退免费 purpose 全量 chat（spark-x2.6, 0 积分），再回退 legacy 免费补全。
       if (freeFallback && isQuotaFailure(response.status, text)) {
         const fp = await freePurposeAnswer({ auth, body: cleaned.body, signal, fallback: true })
         if (fp) return fp
@@ -894,7 +816,6 @@ export function createModelFetch({
       return providerErrorResponse(400, '图片请求体不是 JSON')
     }
     if (!isPlainObject(req)) return providerErrorResponse(400, '图片请求体不是 JSON 对象')
-    // 与桌面端官方图片生成同形：{model, prompt, n:1, image?}；不转发 size/quality/response_format/style 等字段。
     const out = { model: req.model, prompt: req.prompt, n: 1 }
     if (typeof req.image === 'string' && req.image.trim() !== '') out.image = req.image
     else if (Array.isArray(req.image)) {
@@ -919,10 +840,6 @@ export function createModelFetch({
     return finishImageResponse({ response, requestBytes, signal, label: 'images' })
   }
 
-  /**
-   * POST /api/v1/images/edits（桌面端改图是 multipart FormData：model,prompt,n=1,image|image[]，可选 mask/size 等；purpose=image_edit）。
-   * 插件优先原样转发 multipart（保留 boundary 与字段）；也接受 JSON 入参并归一为 {model,prompt,n:1,image?}。
-   */
   async function handleImageEdits({ authRef, incoming }) {
     const base = String(authRef.modelBaseUrl || MODEL_BASE).replace(/\/+$/, '')
     const signal = incoming.signal
@@ -992,7 +909,6 @@ export function createModelFetch({
         url: `${base}/videos`,
         method: 'POST',
         body: made.json,
-        // 2.0.2 视频请求不带 X-Loomy-Request-Purpose（源码中不存在 video_generate）、Kernel、Request-Id、traceparent、Device-ID。
         chat: false,
         profile: 'videos-create',
         headersExtra: { extra: { 'Idempotency-Key': randomUuid() } },
@@ -1079,7 +995,7 @@ export function createModelFetch({
       try { target = new URL(at, `${base}/`).href } catch { target = '' }
       const gatewayOrigin = (() => { try { return new URL(base).origin } catch { return '' } })()
       let targetOrigin = ''
-      try { targetOrigin = new URL(target).origin } catch { /* ignore */ }
+      try { targetOrigin = new URL(target).origin } catch { }
       if (!target || (!isPublicHttps(target) && targetOrigin !== gatewayOrigin)) {
         return providerErrorResponse(502, `Loomy 视频服务给的下载地址不可用：${clipText(at, 200) || '空'}`)
       }
@@ -1114,7 +1030,7 @@ export function createModelFetch({
     return Response.json({ object: 'list', data: Object.values(catalog.models).map((m) => ({ id: m.id, object: 'model', owned_by: 'loomy' })) })
   }
 
-  return async function fetch(input, init = {}) {
+  return async function (input, init = {}) {
     const incoming = await readIncomingRequest(input, init)
     const pathname = pathNameOf(incoming.url)
     let auth

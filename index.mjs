@@ -1,15 +1,3 @@
-// @ki11a-conton/opencode-loomy-desktop-auth — Loomy Agent（讯飞 Loomy 桌面端 v2.0.2）的 magpie/OpenCode 供应商插件。
-//
-// 能力：
-//  - 短信验证码登录：account.xfinfr.com HMAC 签名两步（社区插件同款，免滑块）；可同时填 loomy_web_session
-//  - 粘贴登录令牌（loomy-desktop://auth/callback?...）/ 粘贴 loomy_web_session Cookie（登录取代原浏览器登录）
-//  - 反代全部 Loomy 官方模型：chat completions、image generations、videos
-//  - 积分展示：每日积分 / 永久积分 / 全部总积分
-//  - 每日自动签到（auth.checkin）+ 手动签到（卡片按钮 auth.action，含 Geetest 安全验证页）
-//  - 反风控：Desktop 同款请求头、设备 ID、设备证据（X-Loomy-Device-Token）、会话续期、有界重试
-//  - 提示词清洗：系统消息里的第三方代理品牌身份句中性化、零宽/控制字符清理、body 白名单
-//
-// 跑在 Bun 插件宿主（可联网、可起子进程/浏览器、可读写 ~/.config/magpie/loomy-desktop）。
 import {
   CLIENT_HEADER,
   MODEL_BASE,
@@ -30,13 +18,12 @@ import { WorkspaceClient, buildAuthFromCookie, normalizeCookie } from './src/wor
 import { createQuotaFarm, createQuotaFarmState } from './src/quotafarm.mjs'
 import { isSpoofEnabled, rotateSpoofIdentity } from './src/spoof.mjs'
 
-// 账号卡片动作（auth.usage 的 actions + auth.action 处理）
-export const FARM_ACTION = Object.freeze({
+const FARM_ACTION = Object.freeze({
   id: 'loomy-farm',
   label: '一键收菜（首登/签到/任务）',
   labels: { zh: '一键收菜（首登/签到/任务）', 'zh-TW': '一鍵收菜（首登/簽到/任務）', en: 'Harvest rewards' },
 })
-export const SPOOF_ROTATE_ACTION = Object.freeze({
+const SPOOF_ROTATE_ACTION = Object.freeze({
   id: 'loomy-spoof-rotate',
   label: '轮换设备身份',
   labels: { zh: '轮换设备身份', 'zh-TW': '輪換裝置身份', en: 'Rotate device identity' },
@@ -51,12 +38,12 @@ function makeLogger(client) {
         client.app.log({ body: { service: PROVIDER_ID, level: 'info', message: text } })
         return
       }
-    } catch { /* 宿主 log 不可用时退回 console */ }
-    try { console.error(text) } catch { /* ignore */ }
+    } catch { }
+    try { console.error(text) } catch { }
   }
 }
 
-export function LoomyDesktopAuthPlugin(input = {}) {
+function LoomyDesktopAuthPlugin(input = {}) {
   const client = input?.client ?? null
   const magpie = input?.magpie ?? null
   const log = makeLogger(client)
@@ -67,9 +54,6 @@ export function LoomyDesktopAuthPlugin(input = {}) {
     cookie: authCookie(auth),
     spoofKey: auth?.userId || auth?.accountId || '',
   })
-  // 模型网关传输：可选 Node sidecar（让模型请求的 TLS/JA3 与头序对齐桌面端 Node fetch）。
-  // 默认 auto：仅当检测到 Node 24 + undici 7.21（桌面端同档）才启用；否则/失败自动回退 Bun fetch。
-  // LOOMY_DESKTOP_MODEL_TRANSPORT=bun 关闭；=node 强制（Node>=18 即可）；LOOMY_DESKTOP_NODE 可指定/禁用 Node。
   let modelSidecar = null
   let modelSidecarChecked = false
   const ensureModelTransport = () => {
@@ -83,7 +67,7 @@ export function LoomyDesktopAuthPlugin(input = {}) {
       if (!useSidecar) return null
       modelSidecar = createNodeSidecarFetch({ env: process.env, log, nodeInfo })
       log(`[loomy-desktop] 模型请求优先走 Node sidecar（${nodeInfo.node} / OpenSSL ${nodeInfo.openssl} / undici ${nodeInfo.undici}）`)
-      try { process.once('exit', () => { try { modelSidecar?.close() } catch { /* ignore */ } }) } catch { /* ignore */ }
+      try { process.once('exit', () => { try { modelSidecar?.close() } catch { } }) } catch { }
     } catch {
       modelSidecar = null
     }
@@ -96,7 +80,6 @@ export function LoomyDesktopAuthPlugin(input = {}) {
     log,
     actionsSupported,
   })
-  // 配额农场：首登 / 签到 / onboarding / 宠物奖励 / 兑换码；奖励路径走设备证据（headersForGrant）。
   const quotaFarm = createQuotaFarm({
     fetchImpl: fetch,
     log,
@@ -211,7 +194,6 @@ export function LoomyDesktopAuthPlugin(input = {}) {
 
     async checkin(getAuth, _provider, options = {}) {
       const base = await points.autoCheckin(getAuth, _provider, options)
-      // LOOMY_DESKTOP_AUTO_FARM=1：签到后顺带收首登/onboarding/宠物奖励（签到仍由 points.autoCheckin 走 Geetest 流程）。
       if (String(process.env.LOOMY_DESKTOP_AUTO_FARM ?? '0') === '1') {
         try {
           const authNow = await Promise.resolve().then(() => getAuth()).catch(() => null)
@@ -223,7 +205,7 @@ export function LoomyDesktopAuthPlugin(input = {}) {
               if (typeof base.credit === 'number') base.credit += Number(report.claimedPoints) || 0
             }
           }
-        } catch { /* 额外收菜失败不影响签到结果 */ }
+        } catch { }
       }
       return base
     },
@@ -236,7 +218,7 @@ export function LoomyDesktopAuthPlugin(input = {}) {
         if (!authNow || (!authNow.userId && !authNow.accountId)) return { message: '请先登录 Loomy Agent 再轮换设备身份' }
         try {
           const rotated = rotateSpoofIdentity(authNow.userId || authNow.accountId)
-          try { evidence.invalidate({ refresh: true }) } catch { /* ignore */ }
+          try { evidence.invalidate({ refresh: true }) } catch { }
           log(`[loomy-desktop] 设备身份已轮换：generation=${rotated.generation} deviceId=${rotated.deviceId}`)
           return { message: `设备身份已轮换：deviceId=${rotated.deviceId}（generation ${rotated.generation}，旧设备证据已清空）` }
         } catch (error) {
@@ -291,14 +273,11 @@ export function LoomyDesktopAuthPlugin(input = {}) {
           current = await sessions.ensureModelSession(account, {})
         } catch (error) {
           if (error?.signIn === 'expired') throw Object.assign(new Error(error.message), { signIn: 'expired' })
-          // 续期失败但仍可尝试用旧 session 拉目录
         }
         const catalog = await fetchModelCatalog({ auth: current, log })
         if (catalog.source === 'fallback') {
-          // 拉不到线上目录：保留 magpie 已有的模型列表
           return provider.models
         }
-        // 线上目录 + 免费通道虚拟模型（loomy-free，0 积分）
         return withFreeModel(catalog.models)
       },
     },
@@ -324,3 +303,5 @@ export const _internal = {
   points: pointsInternal,
   defaultPlugin: LoomyDesktopAuthPlugin,
 }
+
+export default LoomyDesktopAuthPlugin

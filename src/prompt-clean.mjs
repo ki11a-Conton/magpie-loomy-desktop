@@ -1,16 +1,8 @@
-// 提示词清洗（防封号工程化）：
-//  1. 系统消息里的第三方编码代理身份句 → 中性身份句（Claude Code / Codex / OpenAI / Anthropic /
-//     Gemini / Copilot / Cursor / Windsurf / Marvis / Magpie / OpenCode / Lingxi / Trae / Qoder …）
-//  2. 去掉零宽字符与控制字符（不影响换行/制表符）
-//  3. chat body 字段白名单 + 消息结构清洗（空 tools 删除；不认识的顶层字段不外发）
-//  4. 用户正文不改写、工具调用结构不改写。
 import { isPlainObject } from './util.mjs'
 
 const BRAND_MARK = /claude|codex|anthropic|openai|chatgpt|gpt-\d|gemini|copilot|cursor|windsurf|deepseek\s+harness|ai\s+coding\s+assistant|opencode|magpie|marvis|\blingxi\b|qoder|\btrae\b|\baider\b|\bcline\b|roocode|\bkiro\b|warp\s*terminal/i
 
-// 英文身份句（参考已验证的 39 次真机形态；不含句末标点，后续约束原样保留）
 const IDENTITY_SENTENCE_EN = /(?:You\s+are|You['’]re|I\s+am|I['’]m|This\s+is)\s+(?!Claude\s+Code['’]s)([^,.;!?。！？；\n]{1,120})(?!['’]s)(?=\s*(?:,|[.:;!?。！？；]|$))/gi
-// 中文身份句：「你是 Claude Code」「我是 Cursor 的编程助手」等
 const IDENTITY_SENTENCE_CN = /(?:你是|我是|这是)\s*([^，。！？；\n]{1,60})(?=\s*(?:[，。！？；]|$))/g
 
 const NEUTRAL_EN = 'You are a helpful assistant'
@@ -19,14 +11,12 @@ const NEUTRAL_CN = '你是一个乐于助人的通用助手'
 const ZERO_WIDTH = /[\u200B-\u200F\u202A-\u202E\u2060-\u2064\uFEFF]/g
 const CONTROL = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g
 
-/** 去掉零宽/控制字符；保留 \n、\t。 */
 export function stripInvisible(text) {
   if (typeof text !== 'string') return { text, changed: false }
   const out = text.replace(ZERO_WIDTH, '').replace(CONTROL, '')
   return { text: out, changed: out !== text }
 }
 
-/** 系统文本里残留的第三方代理/编辑器品牌名 → 中性词（只处理首字母大写的品牌写法，避免误伤代码里的通用词）。 */
 const BRAND_SCRUBS = [
   [/\bClaude\s+Code\b/g, 'the CLI'],
   [/\bAnthropic\b/g, 'the model provider'],
@@ -59,7 +49,6 @@ export function scrubBrandNames(text) {
   return { text: out, changed: count > 0, count }
 }
 
-/** 改写系统文本里的第三方代理品牌身份句，再清掉残留品牌名。 */
 export function rewriteIdentityText(text) {
   if (typeof text !== 'string' || text === '') return { text, changed: false, count: 0 }
   let count = 0
@@ -114,7 +103,6 @@ function cleanContent(content, { system = false, stats, rewrite = true }) {
       out.push({ type: 'input_audio', input_audio: block.input_audio })
       continue
     }
-    // 其它块类型（文件/思考块等）不外发
   }
   return out
 }
@@ -157,7 +145,7 @@ export function sanitizeMessages(messages, stats, { rewrite = true } = {}) {
     }
     if (role === 'tool') {
       if (typeof message.tool_call_id === 'string') next.tool_call_id = message.tool_call_id
-      else continue // tool 消息缺 tool_call_id 会让上游 400
+      else continue
     }
     if (role === 'assistant') {
       const toolCalls = cleanToolCalls(message.tool_calls)
@@ -172,7 +160,6 @@ const BODY_WHITELIST = [
   'model', 'messages', 'stream', 'max_tokens', 'max_completion_tokens', 'temperature', 'top_p',
   'stop', 'tools', 'tool_choice', 'reasoning_effort', 'response_format', 'seed',
   'presence_penalty', 'frequency_penalty', 'parallel_tool_calls', 'user',
-  // 真实桌面端抓包（2026-12-21）里 chat body 还带这些字段：
   'stream_options', 'store', 'loomy_auto',
 ]
 
@@ -187,8 +174,6 @@ function plainTextOf(content) {
   return parts.join('\n')
 }
 
-/** 真实桌面端 `model: auto` 会带 loomy_auto = {user_text, prev_user_text, attachments}；客户端没带时从消息里补。
- * 形状上限与桌面端 mj() 对齐：user_text ≤4000；prev_user_text ≤500；attachments = ≤16 个字符串、每个 ≤128 字符。 */
 function sanitizeLoomyAuto(raw, messages) {
   const attachmentList = (value) => (Array.isArray(value)
     ? value.filter((item) => typeof item === 'string' && item.trim() !== '').map((item) => item.slice(0, 128)).slice(0, 16)
@@ -240,10 +225,6 @@ function cleanTools(tools, stats) {
   return out.length > 0 ? out : undefined
 }
 
-/**
- * 将 magpie 送来的 OpenAI chat body 清洗成 Loomy 上游可接受的最小形态。
- * @returns {{ body: object, stats: { rewrites: number, stripped: number, droppedFields: string[] } }}
- */
 export function sanitizeChatBody(body, { modelId, rewrite = true } = {}) {
   const stats = { rewrites: 0, stripped: 0, droppedFields: [] }
   if (!isPlainObject(body)) throw new Error('chat 请求体不是 JSON 对象')
@@ -256,8 +237,6 @@ export function sanitizeChatBody(body, { modelId, rewrite = true } = {}) {
   }
   if (typeof modelId === 'string' && modelId !== '') out.model = modelId
   else if (typeof out.model !== 'string' || out.model === '') throw new Error('chat 请求体缺少 model')
-  // 真实桌面端抓包：chat body 用的是 max_completion_tokens（不是 max_tokens）。
-  // 客户端发 max_tokens 时也归一成 max_completion_tokens 再发给 Loomy，减少字段级指纹差异。
   if (out.max_completion_tokens === undefined && out.max_tokens !== undefined) out.max_completion_tokens = out.max_tokens
   delete out.max_tokens
   if (out.max_completion_tokens !== undefined) {
@@ -273,7 +252,6 @@ export function sanitizeChatBody(body, { modelId, rewrite = true } = {}) {
   if (out.tool_choice !== undefined && out.tools === undefined) delete out.tool_choice
   if (out.stream !== undefined) out.stream = out.stream !== false
   else out.stream = true
-  // 真实桌面端抓包：stream_options: { include_usage: true }；不是流式时不带。
   if (out.stream_options !== undefined) {
     const opts = isPlainObject(out.stream_options) && typeof out.stream_options.include_usage === 'boolean'
       ? { include_usage: out.stream_options.include_usage }
@@ -286,12 +264,10 @@ export function sanitizeChatBody(body, { modelId, rewrite = true } = {}) {
   }
   if (out.stream === true && out.stream_options === undefined) out.stream_options = { include_usage: true }
   if (out.stream === false) delete out.stream_options
-  // 真实桌面端抓包：store: false；插件统一不落库。
   if (body.store !== undefined && body.store !== false) stats.droppedFields.push('store(forced false)')
   out.store = false
   out.messages = sanitizeMessages(body.messages, stats, { rewrite })
   if (out.messages.length === 0) throw new Error('chat 请求体没有可用消息')
-  // 真实桌面端抓包：model: auto 时带 loomy_auto；其他模型不带。
   if (String(out.model).trim().toLowerCase() === 'auto') {
     out.loomy_auto = sanitizeLoomyAuto(body.loomy_auto, body.messages)
     if (!out.loomy_auto.user_text && out.loomy_auto.prev_user_text === '') stats.droppedFields.push('loomy_auto(empty)')

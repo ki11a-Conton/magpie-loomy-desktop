@@ -1,15 +1,3 @@
-// Loomy 2.0.2 客户端 mark（traceparent parent-id = random8 + mark8）。
-//
-// 算法从 loomy-native.node 2.0.2 逆向并验证（详见仓库外证据 native-mark-deep-dive.md / docs/VALIDATION.md）：
-//   K   = 2.0.2 内嵌 32 字节 key（从 .rdata 表派生，版本绑定）
-//   H1  = HMAC-SHA256(K, ASCII(sessionHash64))
-//   M   = "lm1\n" + decimal(minute) + "\n" + METHOD + "\n" + PATH + "\n" + DIGEST + "\n" + RANDOM8
-//   mark= hex(HMAC-SHA256(H1, M)[0:4])
-//   traceparent = "00-" + traceId(16B) + "-" + random8 + mark + "-01"
-//
-// 与桌面端 createClientMark 的差异：桌面端由 native 门控（exe 名 Loomy.exe + 模块路径）决定是否启用；
-// 插件运行在 Bun 里，直接按同一算法计算；只对 2.0.2 启用（版本/平台不同则回退普通 traceparent）。
-// 可用 LOOMY_DESKTOP_CLIENT_MARK=0 关闭；不会在失败/不合法输入时发送半成品 traceparent。
 import { createHash, createHmac, randomBytes as nodeRandomBytes } from 'node:crypto'
 import { CLIENT_VERSION } from './constants.mjs'
 
@@ -24,7 +12,6 @@ const TRACEPARENT_RE = /^00-([0-9a-f]{32})-[0-9a-f]{16}-[0-9a-f]{2}$/i
 const MARK_RE = /^[0-9a-f]{8}$/
 const MULTIPART_RE = /^multipart\//i
 
-// 服务端时钟偏移（毫秒）：按桌面端 observe() 的规则从响应 Date 头更新：Date + 500ms - now。
 let skewMs = 0
 
 export function resetMarkClock() {
@@ -53,12 +40,10 @@ function digest32(buf) {
   return createHash('sha256').update(buf).digest('hex').slice(0, 32)
 }
 
-/** 与桌面端 createClientMark 相同的 body 摘要；不支持的 body 类型返回 null（不签名）。 */
 export function bodyDigest(body) {
   if (body == null) return digest32(Buffer.alloc(0))
   if (body instanceof URLSearchParams) body = body.toString()
   if (typeof body === 'string') {
-    // 桌面端先按 UTF-16 code unit 截 65537，再 UTF-8 编码截 65536 字节
     return digest32(Buffer.from(body.slice(0, BODY_DIGEST_LIMIT + 1), 'utf8').subarray(0, BODY_DIGEST_LIMIT))
   }
   if (ArrayBuffer.isView(body)) {
@@ -70,7 +55,6 @@ export function bodyDigest(body) {
   return null
 }
 
-/** 与桌面端 markPath 相同：从第一个 "/api/" 起的子串；没有返回 null。 */
 export function markPath(urlOrPath) {
   const s = typeof urlOrPath === 'string' ? urlOrPath : ''
   const i = s.indexOf('/api/')
@@ -88,10 +72,6 @@ export function makeMark(minute, method, path, digest, random8, sessionHashHex) 
   return createHmac('sha256', h1).update(message).digest().subarray(0, 4).toString('hex')
 }
 
-/**
- * 生成带 mark 的 traceparent；不满足条件时返回 null（调用方回退普通 traceparent）。
- * @param {{method?: string, url?: string, pathname?: string, body?: any, contentType?: string, session?: string, now?: number, random?: Function, version?: string}} opts
- */
 export function signedTraceparent({
   method = 'GET',
   url = '',
@@ -129,7 +109,6 @@ export function signedTraceparent({
   return `00-${traceId}-${random8}${mark}-01`
 }
 
-/** 从 traceparent 中解析 parent-id 的 mark8（测试/诊断用）；不合法返回 ''。 */
 export function markOfTraceparent(traceparent) {
   const m = TRACEPARENT_RE.exec(String(traceparent ?? ''))
   return m ? String(traceparent).split('-')[2].slice(8) : ''
