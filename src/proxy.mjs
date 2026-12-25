@@ -415,6 +415,21 @@ export function isPublicHttps(href) {
   return true
 }
 
+function sleepAbortable(ms, signal) {
+  if (signal?.aborted) return Promise.reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 export function createModelFetch({
   getAuth,
   sessions,
@@ -443,6 +458,7 @@ export function createModelFetch({
   const maxOverloadRetries = envInt('LOOMY_DESKTOP_MAX_OVERLOAD_RETRIES', DEFAULT_MAX_OVERLOAD_RETRIES)
   const maxNetworkRetries = envInt('LOOMY_DESKTOP_MAX_NETWORK_RETRIES', DEFAULT_MAX_NETWORK_RETRIES)
   const shortRateRetryCapMs = envInt('LOOMY_DESKTOP_SHORT_RATE_RETRY_MS', 1500)
+  const rateRetryBudgetMs = envInt('LOOMY_DESKTOP_RATE_RETRY_BUDGET_MS', 20000)
   const limiterKeyOf = (auth) => {
     const who = auth?.userId || auth?.accountId || auth?.phone || ''
     return who ? `user:${who}` : `token:${sha256Hex(auth?.access || auth?.cookie || 'unknown').slice(0, 16)}`
@@ -464,6 +480,7 @@ export function createModelFetch({
     let overloadRetries = 0
     let networkRetries = 0
     let waitedMs = 0
+    let rateWaitedMs = 0
     const chatId = chat ? chatIdOf(authRef, headersExtra.inboundHeaders, loneChats) : ''
     const msgId = chat ? randomUuid() : ''
     const turnId = chat ? randomUuid() : ''
@@ -552,11 +569,25 @@ export function createModelFetch({
         }
         let retryAfter = retryAfterMsOf(response)
         if ((retryAfter === null || retryAfter <= 0) && peek.rateLimit.retryAfterMs) retryAfter = peek.rateLimit.retryAfterMs
+        if (response.status === 429 && (retryAfter === null || retryAfter <= 0)) {
+          const wait = 1200 + Math.floor(Math.random() * 800)
+          if (rateRetries < maxRateRetries && rateWaitedMs + wait <= rateRetryBudgetMs) {
+            rateRetries += 1
+            rateWaitedMs += wait
+            log?.(`[loomy-desktop] ${label} 上游繁忙（429），${wait}ms 后重试（${rateRetries}/${maxRateRetries}）`)
+            try { await response.body?.cancel?.() } catch { }
+            await sleepAbortable(wait, signal)
+            continue
+          }
+          log?.(`[loomy-desktop] ${label} 上游繁忙（429）：已重试 ${rateRetries} 次、等待 ${Math.round(rateWaitedMs / 1000)} 秒仍未恢复，返回 429`)
+          return { response }
+        }
         const cooldown = limiter.onRateLimited({ retryAfterMs: retryAfter })
         const shortRetry = retryAfter !== null && retryAfter > 0 && retryAfter <= shortRateRetryCapMs
         if (shortRetry && rateRetries < maxRateRetries) {
           rateRetries += 1
           waitedMs += limiter.nextWaitMs()
+          rateWaitedMs += limiter.nextWaitMs()
           log?.(`[loomy-desktop] ${label} 上游限流（第 ${rateRetries} 次，冷却 ${cooldown}ms）：并发上限 ${limiter.limit}，起步间隔 ${limiter.minIntervalMs}ms`)
           try { await response.body?.cancel?.() } catch { }
           continue

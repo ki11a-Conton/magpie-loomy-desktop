@@ -123,6 +123,7 @@
   - 限流器仍记录 429 并降并发/加间距（自适应恢复不变），但不再把本次请求排到冷却之后；chat 的限流 key 按「账号+模型」隔离（`user:<id>:<model>`），deepseek 的限流不再拖累同账号其它模型。
   - HTTP 200 限流业务信封（`RATE_LIMITED` 等）转为 429 `loomy_rate_limited` 返回（保留上游文案）；5xx/408/网络错误重试逻辑不变。
   - 新的 `LOOMY_DESKTOP_MAX_WAIT_MS` 不再用于 429（仅保留兼容解析）；新增 `LOOMY_DESKTOP_SHORT_RATE_RETRY_MS`（默认 1500）控制「短 Retry-After 才重试」阈值。
+- **2026-12-25 后续修复（0.7.2，deepseek 429 仍调用不了）**：0.7.1 的「立即返回 429」会让调用方（DSH 等）直接失败；且真实 429 是上游模型池 `iflytek-spark-loomy-2` 的阵发性繁忙（同一时刻两个账号、两个网关 IP、直连带全套桌面端头都可能 429，隔几秒到几十秒恢复；关闭无证据可绕过的参数/头差异）。现在对 **HTTP 429 且无 Retry-After（临时繁忙）** 的请求在插件内做**有界短重试**：每次等 1.2–2.0s 抖动，重试次数 ≤ `LOOMY_DESKTOP_MAX_RATE_RETRIES`（默认 8）、总等待 ≤ `LOOMY_DESKTOP_RATE_RETRY_BUDGET_MS`（默认 20000ms）；预算耗尽后返回**最后一次上游 429 原文**。临时繁忙 429 **不再调用 `onRateLimited`**（不降并发/不加间距、不推进冷却），避免 0.7.1 观察到的「并发降到 1、冷却累计到 ~30s、后续请求在 acquire 排队 60s 被客户端取消」；带 `Retry-After` 的 429 与 HTTP 200 限流信封仍走原限流器逻辑（短 Retry-After ≤1.5s 重试，否则直接 429）。实测（2026-12-25 18:40-19:00）：直连每 1-3s 单请求 200/429 交替，40s 预算重试 3/4 成功、20s 预算 stream 形态 4/4 成功；修复后经网关连续 6 次 deepseek 请求全部 200。
   识别信号：HTTP 429、`Retry-After` / `retry-after-ms`、JSON `code` 为 `RATE_LIMITED`/`RATE_LIMIT_*`（RPM/TPM/CONCURRENCY/DAILY）/`ACCOUNT_RATE_LIMITED`/`REQUEST_BUDGET`/`TOO_MANY_REQUESTS`/`THROTTLED`、文案含「频繁 / 限流 / too many requests / rate limit / throttle / 每分钟请求或 token 上限 / 并发请求数上限 / 当日用量上限」；HTTP 200/401/403 信封同样识别（识别顺序先于认证失效）。
 - 单请求请求体约 3 MiB 上限：超过 `3 MiB - 4 KiB` 主动 413；上游 400「请求有误，请重试；若多次出现请更新应用版本」在接近上限时改写 413。
 - 超预算的最终 429 响应带 `Retry-After` 与 `error.code: loomy_rate_limited`；`error.code: loomy_body_too_large` 表示请求体超限（413）。

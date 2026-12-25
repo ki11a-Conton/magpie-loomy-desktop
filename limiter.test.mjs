@@ -157,26 +157,49 @@ describe('rate-limit headers', () => {
 describe('model fetch rate-limit handling', () => {
   beforeEach(() => resetLimiterRegistry())
 
-  test('429 without Retry-After returns 429 immediately to caller; limiter still reduces concurrency', async () => {
+  test('transient 429 without Retry-After retries within budget and does not penalize limiter', async () => {
     let calls = 0
     const fetchImpl = async () => {
       calls += 1
-      return jsonResponse({ error: { message: '模型服务当前繁忙，请稍候', type: 'rate_limit_error', code: 429, metadata: { provider_name: 'iflytek-spark-loomy-2' } } }, { status: 429 })
+      if (calls <= 2) {
+        return jsonResponse({ error: { message: '模型服务当前繁忙，请稍候', type: 'rate_limit_error', code: 429, metadata: { provider_name: 'iflytek-spark-loomy-2' } } }, { status: 429 })
+      }
+      return sseResponse('data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n')
     }
-    const proxyFetch = makeProxy({ fetchImpl, auth: baseAuth({ userId: 'rl-retry' }) })
-    const t0 = Date.now()
+    const proxyFetch = makeProxy({ fetchImpl, auth: baseAuth({ userId: 'rl-busy' }) })
+    const res = await proxyFetch(`${MODEL_BASE}/chat/completions`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash-1214', messages: [{ role: 'user', content: 'hi' }] }),
+    })
+    expect(res.status).toBe(200)
+    expect(calls).toBe(3)
+    const limiter = getAccountLimiter('user:rl-busy:deepseek-v4.1-flash-1214')
+    expect(limiter.rateLimitedCount).toBe(0)
+    expect(limiter.limit).toBe(8)
+  })
+
+  test('transient 429 exhausting its retry budget returns the upstream 429', async () => {
+    let calls = 0
+    const fetchImpl = async () => {
+      calls += 1
+      return jsonResponse({ error: { message: '模型服务当前繁忙，请稍候', type: 'rate_limit_error', code: 429 } }, { status: 429 })
+    }
+    const proxyFetch = makeProxy({
+      fetchImpl,
+      auth: baseAuth({ userId: 'rl-busy2' }),
+      env: { LOOMY_DESKTOP_RATE_RETRY_BUDGET_MS: '2000', LOOMY_DESKTOP_MAX_RATE_RETRIES: '8' },
+    })
     const res = await proxyFetch(`${MODEL_BASE}/chat/completions`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'deepseek-v4.1-flash-1214', messages: [{ role: 'user', content: 'hi' }] }),
     })
     expect(res.status).toBe(429)
-    expect(calls).toBe(1)
-    expect(Date.now() - t0).toBeLessThan(500)
+    expect(calls).toBe(2)
     const body = await res.json()
     expect(body.error.message).toContain('模型服务当前繁忙')
-    const limiter = getAccountLimiter('user:rl-retry:deepseek-v4.1-flash-1214')
-    expect(limiter.rateLimitedCount).toBe(1)
-    expect(limiter.limit).toBe(4)
+    const limiter = getAccountLimiter('user:rl-busy2:deepseek-v4.1-flash-1214')
+    expect(limiter.rateLimitedCount).toBe(0)
+    expect(limiter.limit).toBe(8)
   })
 
   test('429 with short Retry-After retries transparently and reduces concurrency', async () => {
@@ -219,16 +242,16 @@ describe('model fetch rate-limit handling', () => {
     expect(payload.error.message).toContain('操作过于频繁')
   })
 
-  test('persistent 429 without Retry-After returns 429 immediately, one upstream call', async () => {
+  test('transient 429 with retry budget disabled returns 429 immediately', async () => {
     let calls = 0
     const fetchImpl = async () => {
       calls += 1
-      return jsonResponse({ detail: 'rate limit exceeded' }, { status: 429 })
+      return jsonResponse({ error: { message: '模型服务当前繁忙，请稍候' } }, { status: 429 })
     }
     const proxyFetch = makeProxy({
       fetchImpl,
       auth: baseAuth({ userId: 'rl-exhausted' }),
-      env: { LOOMY_DESKTOP_MAX_RATE_RETRIES: '8', LOOMY_DESKTOP_MAX_WAIT_MS: '1000' },
+      env: { LOOMY_DESKTOP_RATE_RETRY_BUDGET_MS: '0' },
     })
     const res = await proxyFetch(`${MODEL_BASE}/chat/completions`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
@@ -236,7 +259,7 @@ describe('model fetch rate-limit handling', () => {
     })
     expect(res.status).toBe(429)
     expect(calls).toBe(1)
-    expect(getAccountLimiter('user:rl-exhausted:spark-x').rateLimitedCount).toBe(1)
+    expect(getAccountLimiter('user:rl-exhausted:spark-x').rateLimitedCount).toBe(0)
   })
 
   test('5xx overload retries with backoff then succeeds', async () => {

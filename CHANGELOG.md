@@ -2,6 +2,24 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/)。
 
+## 0.7.2 — 2026-12-25（deepseek 阵发 429 仍调用不了：有界短重试）
+
+- 根因（0.7.1 后续）：上游 deepseek 模型池 `iflytek-spark-loomy-2` 阵发 429「模型服务当前繁忙」（无 Retry-After），两个账号/两个网关 IP/完整桌面端头都会 429、隔几秒到几十秒恢复；0.7.1 立即返回 429 让调用方直接失败；同时 0.7.1 仍调用限流器 onRateLimited，使并发上限降到 1、冷却累计到约 30s，后续请求在 acquire 排队导致 60s 超时/499。
+- 修复：对「HTTP 429 且无 Retry-After」的临时繁忙做插件内有界短重试（每次 1.2–2.0s 抖动，重试 ≤ `LOOMY_DESKTOP_MAX_RATE_RETRIES`=8，总等待 ≤ `LOOMY_DESKTOP_RATE_RETRY_BUDGET_MS`=20000ms），耗尽后返回最后一次上游 429 原文；临时繁忙 429 不再惩罚限流器（不降并发、不推进冷却）。带 Retry-After 的 429 与 200 限流信封保持 0.7.1 行为（短 ≤1.5s 重试，否则直接 429）。
+- 测试：limiter.test.mjs 覆盖临时 429 重试成功、预算耗尽返回原 429、预算关闭立即返回；全量 236 pass / 0 fail / 1877 expect / 11 files；check.mjs 19 项通过 0 失败。
+- 实测（2026-12-25 18:40-19:00）：直连 200/429 交替；20s 预算 stream 形态 4/4 成功；修复后经网关连续 6 次 deepseek 全 200。
+
+## 0.7.1 — 2026-12-25（deepseek 429 挂起修复）
+
+- 根因：上游 deepseek 阵发性 429「模型服务当前繁忙」（无 Retry-After），插件此前按限流器指数退避重试 8 次、累计等待最长 300s；调用方（DSH 等 60s 超时）取消 → 499，表现为「deepseek 调用不了」；且限流器按账号共享，deepseek 的 429 冷却会拖慢同账号其它模型。
+- 修复：上游 429 默认立即原样返回调用方（保留状态码/原文/Retry-After），仅当上游给出 ≤1.5s 的短 Retry-After 才在请求内重试；限流器仍降并发/加间距但不再让请求排到冷却后；chat 限流 key 改为「账号+模型」隔离；HTTP 200 限流业务信封转为 429 loomy_rate_limited。
+- 测试：更新 limiter.test.mjs 覆盖新语义；全量 235 pass / 0 fail / 1874 expect / 11 files；check.mjs 19 项通过 0 失败。
+
+## 0.7.0 — 2026-12-24（按 magpie-plugin-dev 规范化）
+
+- 源码去注释 642→0；清理未使用导入/局部变量；入口仅 `export default` + `_internal` 对象；`README.md` 精简至 58 行；`docs/PROTOCOL.md` 更新登录方式与免费 purpose 下线现状；新增 `AGENTS.md`；修复 `workspace.mjs` `withoutEvidence` 引用。
+
+
 ## 0.6.2 — 2026-12-24（上游下线免费 purpose：默认明确报错，不再静默降级）
 
 - **上游变化**（实测，两个账号一致）：`assistant.asr-correct`、`pet.comment` → 400 `该功能用途已下线，请升级客户端`；`assistant.completion` → 400 `输入补全请使用专用接口 /api/v1/free/assistant/completion`。`loomy-free` / `loomy-free-qwen` 的 0 积分全量 chat 通道已不可用。
