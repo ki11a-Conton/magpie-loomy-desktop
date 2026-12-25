@@ -5,7 +5,6 @@ import {
   DEFAULT_MAX_NETWORK_RETRIES,
   DEFAULT_MAX_OVERLOAD_RETRIES,
   DEFAULT_MAX_RATE_RETRIES,
-  DEFAULT_MAX_RETRY_WAIT_MS,
   FREE_MODEL_ID,
   FREE_QWEN_MODEL_ID,
   FREE_PURPOSE_ROUTES,
@@ -443,7 +442,7 @@ export function createModelFetch({
   const maxRateRetries = envInt('LOOMY_DESKTOP_MAX_RATE_RETRIES', DEFAULT_MAX_RATE_RETRIES)
   const maxOverloadRetries = envInt('LOOMY_DESKTOP_MAX_OVERLOAD_RETRIES', DEFAULT_MAX_OVERLOAD_RETRIES)
   const maxNetworkRetries = envInt('LOOMY_DESKTOP_MAX_NETWORK_RETRIES', DEFAULT_MAX_NETWORK_RETRIES)
-  const maxWaitMs = envInt('LOOMY_DESKTOP_MAX_WAIT_MS', DEFAULT_MAX_RETRY_WAIT_MS)
+  const shortRateRetryCapMs = envInt('LOOMY_DESKTOP_SHORT_RATE_RETRY_MS', 1500)
   const limiterKeyOf = (auth) => {
     const who = auth?.userId || auth?.accountId || auth?.phone || ''
     return who ? `user:${who}` : `token:${sha256Hex(auth?.access || auth?.cookie || 'unknown').slice(0, 16)}`
@@ -455,8 +454,8 @@ export function createModelFetch({
     return sessions.ensureModelSession(auth, {})
   }
 
-  async function sendAuthorized({ authRef, url, method, body, purpose, chat = false, profile = 'chat', headersExtra = {}, accept, signal, label, skipEvidence = false }) {
-    const limiter = getAccountLimiter(limiterKeyOf(authRef), limiterSettings)
+  async function sendAuthorized({ authRef, url, method, body, purpose, chat = false, profile = 'chat', headersExtra = {}, accept, signal, label, skipEvidence = false, limiterKey = '' }) {
+    const limiter = getAccountLimiter(limiterKey || limiterKeyOf(authRef), limiterSettings)
     const relativeModelPath = modelPathOf(pathNameOf(url))
     const evidenceEligible = !skipEvidence && String(method || '').toUpperCase() === 'POST' && MODEL_EVIDENCE_PATHS.some((pattern) => pattern.test(relativeModelPath))
     let auth = authRef
@@ -551,25 +550,21 @@ export function createModelFetch({
           const res = providerErrorResponse(400, `Loomy 免费模型：${why}（北京时间 0 点重置；其它模型/账号不受影响）`, { code: 'loomy_free_calls_exhausted' })
           return { response: markLocal(res) }
         }
-        try { await response.body?.cancel?.() } catch { }
         let retryAfter = retryAfterMsOf(response)
         if ((retryAfter === null || retryAfter <= 0) && peek.rateLimit.retryAfterMs) retryAfter = peek.rateLimit.retryAfterMs
         const cooldown = limiter.onRateLimited({ retryAfterMs: retryAfter })
-        rateRetries += 1
-        const nextWait = limiter.nextWaitMs()
-        if (rateRetries > maxRateRetries || waitedMs + nextWait > maxWaitMs) {
-          const remainingMs = Math.max(1000, nextWait)
-          const res = providerErrorResponse(
-            429,
-            `Loomy 上游限流：已重试 ${rateRetries - 1} 次、累计等待 ${Math.round(waitedMs / 1000)} 秒仍受限（${peek.rateLimit.message || '请稍后重试'}）。已按自适应策略降速，稍后自动恢复。`,
-            { code: 'loomy_rate_limited', type: 'provider_error' },
-          )
-          res.headers.set('Retry-After', String(Math.max(1, Math.ceil(remainingMs / 1000))))
-          return { response: markLocal(res) }
+        const shortRetry = retryAfter !== null && retryAfter > 0 && retryAfter <= shortRateRetryCapMs
+        if (shortRetry && rateRetries < maxRateRetries) {
+          rateRetries += 1
+          waitedMs += limiter.nextWaitMs()
+          log?.(`[loomy-desktop] ${label} 上游限流（第 ${rateRetries} 次，冷却 ${cooldown}ms）：并发上限 ${limiter.limit}，起步间隔 ${limiter.minIntervalMs}ms`)
+          try { await response.body?.cancel?.() } catch { }
+          continue
         }
-        waitedMs += nextWait
-        log?.(`[loomy-desktop] ${label} 上游限流（第 ${rateRetries} 次，冷却 ${cooldown}ms）：并发上限 ${limiter.limit}，起步间隔 ${limiter.minIntervalMs}ms`)
-        continue
+        log?.(`[loomy-desktop] ${label} 上游限流：直接返回 429（冷却 ${cooldown}ms）：并发上限 ${limiter.limit}，起步间隔 ${limiter.minIntervalMs}ms`)
+        if (response.status === 429) return { response }
+        try { await response.body?.cancel?.() } catch { }
+        return { response: markLocal(providerErrorResponse(429, `Loomy 上游限流：${peek.rateLimit.message || '请稍后重试'}`, { code: 'loomy_rate_limited', type: 'provider_error' })) }
       }
 
       if (isOverloadStatus(response.status)) {
@@ -718,6 +713,7 @@ export function createModelFetch({
       headersExtra: { inboundHeaders },
       signal,
       label: `chat(${clipText(modelId, 40)})`,
+      limiterKey: `${limiterKeyOf(authRef)}:${bareModel || modelId}`,
     })
     const localChat = takeLocal(response)
     if (localChat) return localChat

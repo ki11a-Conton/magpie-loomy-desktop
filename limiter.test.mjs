@@ -157,7 +157,29 @@ describe('rate-limit headers', () => {
 describe('model fetch rate-limit handling', () => {
   beforeEach(() => resetLimiterRegistry())
 
-  test('429 then success: retries transparently, reduces concurrency, no failure reaches caller', async () => {
+  test('429 without Retry-After returns 429 immediately to caller; limiter still reduces concurrency', async () => {
+    let calls = 0
+    const fetchImpl = async () => {
+      calls += 1
+      return jsonResponse({ error: { message: '模型服务当前繁忙，请稍候', type: 'rate_limit_error', code: 429, metadata: { provider_name: 'iflytek-spark-loomy-2' } } }, { status: 429 })
+    }
+    const proxyFetch = makeProxy({ fetchImpl, auth: baseAuth({ userId: 'rl-retry' }) })
+    const t0 = Date.now()
+    const res = await proxyFetch(`${MODEL_BASE}/chat/completions`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-v4.1-flash-1214', messages: [{ role: 'user', content: 'hi' }] }),
+    })
+    expect(res.status).toBe(429)
+    expect(calls).toBe(1)
+    expect(Date.now() - t0).toBeLessThan(500)
+    const body = await res.json()
+    expect(body.error.message).toContain('模型服务当前繁忙')
+    const limiter = getAccountLimiter('user:rl-retry:deepseek-v4.1-flash-1214')
+    expect(limiter.rateLimitedCount).toBe(1)
+    expect(limiter.limit).toBe(4)
+  })
+
+  test('429 with short Retry-After retries transparently and reduces concurrency', async () => {
     let calls = 0
     const fetchImpl = async () => {
       calls += 1
@@ -166,42 +188,38 @@ describe('model fetch rate-limit handling', () => {
       }
       return sseResponse('data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n')
     }
-    const proxyFetch = makeProxy({ fetchImpl, auth: baseAuth({ userId: 'rl-retry' }) })
-    const t0 = Date.now()
+    const proxyFetch = makeProxy({ fetchImpl, auth: baseAuth({ userId: 'rl-short' }) })
     const res = await proxyFetch(`${MODEL_BASE}/chat/completions`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'spark-x', messages: [{ role: 'user', content: 'hi' }] }),
     })
     expect(res.status).toBe(200)
     expect(calls).toBe(2)
-    expect(Date.now() - t0).toBeGreaterThanOrEqual(4)
     expect(await res.text()).toContain('"content":"ok"')
-    const limiter = getAccountLimiter('user:rl-retry')
+    const limiter = getAccountLimiter('user:rl-short:spark-x')
     expect(limiter.rateLimitedCount).toBe(1)
-    expect(limiter.limit).toBe(4) // 8 → 4
-    expect(limiter.minIntervalMs).toBe(1)
+    expect(limiter.limit).toBe(4)
   })
 
-  test('rate-limit envelope inside HTTP 200 JSON is detected and retried', async () => {
+  test('rate-limit envelope inside HTTP 200 JSON becomes 429 for the caller', async () => {
     let calls = 0
     const fetchImpl = async () => {
       calls += 1
-      if (calls === 1) return jsonResponse({ code: 'RATE_LIMITED', desc: '操作过于频繁，请稍后再试' })
-      return jsonResponse({ id: 'x', choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { points_consumed: 1 } })
+      return jsonResponse({ code: 'RATE_LIMITED', desc: '操作过于频繁，请稍后再试' })
     }
     const proxyFetch = makeProxy({ fetchImpl, auth: baseAuth({ userId: 'rl-envelope' }) })
     const res = await proxyFetch(`${MODEL_BASE}/chat/completions`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'spark-x', stream: false, messages: [{ role: 'user', content: 'hi' }] }),
     })
-    expect(res.status).toBe(200)
-    expect(calls).toBe(2)
+    expect(res.status).toBe(429)
+    expect(calls).toBe(1)
     const payload = await res.json()
-    expect(payload.choices[0].message.content).toBe('ok')
-    expect(payload.usage.credit).toBe(1)
+    expect(payload.error.code).toBe('loomy_rate_limited')
+    expect(payload.error.message).toContain('操作过于频繁')
   })
 
-  test('persistent 429 returns 429 + Retry-After + loomy_rate_limited after retry budget', async () => {
+  test('persistent 429 without Retry-After returns 429 immediately, one upstream call', async () => {
     let calls = 0
     const fetchImpl = async () => {
       calls += 1
@@ -210,19 +228,15 @@ describe('model fetch rate-limit handling', () => {
     const proxyFetch = makeProxy({
       fetchImpl,
       auth: baseAuth({ userId: 'rl-exhausted' }),
-      env: { LOOMY_DESKTOP_MAX_RATE_RETRIES: '1', LOOMY_DESKTOP_MAX_WAIT_MS: '1000' },
+      env: { LOOMY_DESKTOP_MAX_RATE_RETRIES: '8', LOOMY_DESKTOP_MAX_WAIT_MS: '1000' },
     })
     const res = await proxyFetch(`${MODEL_BASE}/chat/completions`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'spark-x', messages: [{ role: 'user', content: 'hi' }] }),
     })
     expect(res.status).toBe(429)
-    expect(calls).toBe(2) // 1 次首试 + 1 次重试
-    expect(res.headers.get('retry-after')).toMatch(/^\d+$/)
-    const payload = await res.json()
-    expect(payload.error.code).toBe('loomy_rate_limited')
-    expect(payload.error.message).toContain('限流')
-    expect(getAccountLimiter('user:rl-exhausted').rateLimitedCount).toBe(2)
+    expect(calls).toBe(1)
+    expect(getAccountLimiter('user:rl-exhausted:spark-x').rateLimitedCount).toBe(1)
   })
 
   test('5xx overload retries with backoff then succeeds', async () => {
