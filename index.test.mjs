@@ -471,12 +471,29 @@ describe('check-in flows', () => {
   })
 
   test('auto checkin reports upstream HTTP errors verbatim', async () => {
-    const service = webCheckinService(workspaceErr(REWARD_VERIFICATION_REQUIRED, '领取奖励需要完成安全验证', 409))
+    const service = webCheckinService(workspaceErr('SOMETHING_ELSE', '领取奖励需要完成安全验证', 409))
     const result = await service.autoCheckin(async () => baseAuth())
     expect(result.outcome).toBe('failed')
     expect(result.message).toContain('HTTP 409')
-    expect(result.message).toContain(REWARD_VERIFICATION_REQUIRED)
+    expect(result.message).toContain('SOMETHING_ELSE')
     expect(result.message).toContain('领取奖励需要完成安全验证')
+  })
+
+  test('auto checkin reports the mandatory Geetest step as captcha and points to the manual action', async () => {
+    const service = webCheckinService(jsonResponse({
+      success: false,
+      code: REWARD_VERIFICATION_REQUIRED,
+      error: '请完成安全验证后领取奖励',
+      verificationId: 'ver-409',
+      captchaId: 'captcha-409',
+      expiresAt: Date.now() + 300_000,
+    }, { status: 409 }))
+    const result = await service.autoCheckin(async () => baseAuth())
+    expect(result.outcome).toBe('captcha')
+    expect(Date.parse(result.until)).toBeGreaterThan(Date.now())
+    expect(result.message).toContain('安全验证')
+    expect(result.message).toContain('立即签到')
+    expect(result.url).toBeUndefined()
   })
 
   test('auto checkin refuses unconfirmed replies instead of reporting success', async () => {

@@ -337,6 +337,13 @@ export function createPointsService({
     if (res.status === 401 || (res.status >= 300 && res.status < 400)) {
       return { outcome: 'failed', message: `未签到：Loomy 网页签到返回 HTTP ${res.status}，网页会话 loomy_web_session 多半已失效，请在网页重新登录后复制新的值（Loomy 网页 Cookie 粘贴）${said ? `（${said}）` : ''}` }
     }
+    if (res.status === 409 && payload?.code === REWARD_VERIFICATION_REQUIRED) {
+      return {
+        outcome: 'captcha',
+        until: nextBeijingMidnightIso(now()),
+        message: '今日签到需要安全验证（极验 Geetest）：服务端强制要求人工滑块，自动任务不会弹窗；请点 Loomy 账号卡片上的「立即签到」打开验证页，滑过后会自动完成今日签到',
+      }
+    }
     if (!res.ok) return { outcome: 'failed', message: `未签到：Loomy 网页签到返回 HTTP ${res.status}${said ? `：${said}` : ''}` }
     const day = payload?.data?.dailyCheckIn
     if (payload?.success !== true || day?.status !== 'claimed' || day?.businessDate !== date) {

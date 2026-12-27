@@ -112,7 +112,7 @@
 - 需要安全验证时返回 `FREE_REWARD_VERIFICATION_REQUIRED`，带 `captcha` 材料（极验 Geetest v4，`initGeetest4({product:'bind'})`）；验证结果提交
   `POST /api/workspace/points/reward-verification/verify` 后用 `X-Loomy-Reward-Verification: <verificationId>` 重放签到。
 - 自动签到照抄社区插件 `@magpie-community/opencode-loomy-auth` 的 `checkin`：不读积分摘要、不附 Bearer/设备证据，只用网页会话 `Cookie: loomy_web_session=<值>` + `Content-Type: application/json`，body `{"businessDate":"<北京时间 YYYY-MM-DD>"}`，`redirect:'manual'`，20s 超时（并跟随宿主取消信号）。`401` 或 `3xx` 报网页会话多半已失效（不改模型登录态 `signIn`）；其它非 2xx 报 HTTP 状态与上游错误码/文案；HTTP 200 必须 `success === true && data.dailyCheckIn.status === 'claimed' && businessDate === 当天` 才返回 `{outcome:'done', until: resetsAt, message:'今日（日期）签到已确认：每日赠送 N 积分'}`，否则报「未确认今日签到」。不返回 `credit`：回复只说明当天状态，无法证明本次调用带来了积分。没有 `loomy_web_session` 直接失败并提示用「Loomy 网页 Cookie 粘贴」补登录。
-- 自动签到不会遇到安全验证流程：服务端要求验证时按普通非 2xx 失败返回，不创建验证页面、不启动浏览器、不重试。只有用户主动手动签到才进入验证页；页面加载 `https://static.geetest.com/v4/gt4.js`，并显示脚本加载失败或超时原因。修复脚本遗漏不等于自动通过验证码。
+- **409 `FREE_REWARD_VERIFICATION_REQUIRED` 是服务端强制人机验证**（2026-12-28 真实复现：账号已有有效 `loomy_web_session` 时，仅 Cookie、加 Origin/Referer/UA/`X-Loomy-Client`、加 Bearer、以及另取 287 字符 `X-Loomy-Device-Token` + `X-Loomy-Risk-Authorized: true` 四种请求全部返回 409；响应含顶层 `verificationId`/`captchaId`/`expiresAt`，无 `data`）。自动签到对该要求返回 `{outcome:'captcha', until:下一北京时间零点, message:'…请点账号卡片「立即签到」…'}`，不创建验证会话、不打开浏览器、不重试。只有用户主动手动签到才进入验证页（`clientFor(auth)` 走 Cookie + Bearer，`verifyReward` 后带 `X-Loomy-Reward-Verification` 重放签到）；页面加载 `https://static.geetest.com/v4/gt4.js`，并显示脚本加载失败或超时原因。修复脚本遗漏不等于自动通过验证码。
 - 手动签到（账号卡片 `loomy-checkin`）保持原逻辑：只在调用前摘要明确 `available` 且本次返回 `claimed` 时才报 `claimed + credit`，否则报 `done`，不虚报领取。
 
 ## 6. 设备证据（腾讯图灵盾）

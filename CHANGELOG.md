@@ -2,7 +2,13 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/)。
 
-## 未发布 — 网页登录自动捕捉 Cookie
+## 未发布 — 签到 409 明确为待人工验证
+
+- 自动签到收到 409 `FREE_REWARD_VERIFICATION_REQUIRED` 时返回 `outcome:'captcha'` 与下一北京时间零点 `until`，提示用户点账号卡片「立即签到」完成极验滑块；不再把强制人机验证显示成普通 HTTP 409 失败，也不自动弹窗/创建验证会话。
+- 2026-12-28 真实复现：带网页 Cookie 的账号签到返回 409（含 `verificationId`/`captchaId`/`expiresAt`）；仅 Cookie、加 Origin/Referer/UA/`X-Loomy-Client`、加 Bearer、加设备证据头四种请求全部 409，服务器强制人工验证。自动签到纯无人值守无法通过该步骤。
+
+## 网页登录自动捕捉 Cookie
+
 
 - 新增登录方式 **「Loomy 网页登录（自动捕捉 Cookie）」**：在系统默认浏览器完成 Loomy 网页登录（手机短信/微信 + 极验滑块），插件临时接管 `HKCU\Software\Classes\loomy-desktop\shell\open\command` 为本地回调转发器，自动捕获浏览器跳转的 `loomy-desktop://auth/callback`，校验 state/request_id 后走 `/api/auth/desktop/token` 换到 `Set-Cookie: loomy_web_session`，再 `buildAuthFromCookie` 完成登录；正常完成/取消/超时/进程退出恢复原协议处理器并清理临时文件。无需 CDP/自动化浏览器，也不依赖读取浏览器 Cookie 库。
 - 实测服务端 `POST /api/auth/desktop/requests` 对 `http://127.0.0.1:<port>/auth/callback`、`http://localhost:...` 均返回 400 `INVALID_CLIENT`（客户端或回调地址未登记），只接受 `loomy-desktop://auth/callback`，因此采用协议处理器转发回调。
