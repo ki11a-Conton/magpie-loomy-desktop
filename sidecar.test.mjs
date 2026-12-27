@@ -38,7 +38,7 @@ describe('node sidecar transport', () => {
       req.on('end', () => {
         res.writeHead(200, { 'content-type': 'text/event-stream' })
         res.flushHeaders()
-        releaseBody = () => res.end('data: first\n\ndata: [DONE]\n\n')
+        releaseBody = () => { if (!res.writableEnded) res.end('data: first\n\ndata: [DONE]\n\n') }
       })
     })
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
