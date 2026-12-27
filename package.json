@@ -1,6 +1,6 @@
 {
   "name": "@providers-aaaa/magpie-loomy-desktop-free",
-  "version": "0.7.2",
+  "version": "0.7.3",
   "description": "Loomy Agent 官方模型反代（免费模型版）：虚拟模型 loomy-free / loomy-free-qwen（purpose 通道已于 2026-12-24 被上游下线，默认明确报错 loomy_free_purpose_retired，可设 LOOMY_DESKTOP_FREE_LEGACY_FALLBACK=1 回退 legacy 免费补全 spark-x2.6）、免滑块短信验证码登录（account.xfinfr.com HMAC-SHA1）/令牌粘贴/Cookie 粘贴、设备/身份伪造、积分农场、设备证据 silent、native mark、Node sidecar、图片改图/视频取消、安装归因与提示词清洗",
   "author": "ki11a-Conton",
   "license": "MIT",
