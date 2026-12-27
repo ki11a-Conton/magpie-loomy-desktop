@@ -1,6 +1,6 @@
 # Loomy Agent 插件 · 免费模型版
 
-magpie / OpenCode 供应商插件，provider id `loomy-desktop`，版本 **0.7.4**。
+magpie / OpenCode 供应商插件，provider id `loomy-desktop`，版本 **0.7.5**。
 
 ## 安装
 

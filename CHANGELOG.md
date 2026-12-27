@@ -2,29 +2,14 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/)。
 
-## 未发布 — 默认浏览器改用绝对路径 cmd.exe
+## 0.7.5 — 2026-12-28（网页登录自动捕捉 Cookie + 自动签到）
 
-- `openInDefaultBrowser` 在 Windows 上优先用 `ComSpec` / `%SystemRoot%\System32\cmd.exe` 绝对路径启动 `start "" <url>`，避免 magpie 进程 PATH 缺少 cmd 时验证页/登录页静默打不开（`spawn('cmd')` 的 ENOENT 曾被吞掉）。
-- 真实复测（2026-12-28）：手动签到验证页在默认 Edge 打开，完成滑块后服务端返回「签到成功，获得 2000 每日积分」，积分摘要 `daily:2000, dailyCheckIn.status:"claimed", businessDate:"2026-12-28"`。
-
-## 未发布（前一条） — 签到 409 明确为待人工验证
-
-
-- 自动签到收到 409 `FREE_REWARD_VERIFICATION_REQUIRED` 时返回 `outcome:'captcha'` 与下一北京时间零点 `until`，提示用户点账号卡片「立即签到」完成极验滑块；不再把强制人机验证显示成普通 HTTP 409 失败，也不自动弹窗/创建验证会话。
-- 2026-12-28 真实复现：带网页 Cookie 的账号签到返回 409（含 `verificationId`/`captchaId`/`expiresAt`）；仅 Cookie、加 Origin/Referer/UA/`X-Loomy-Client`、加 Bearer、加设备证据头四种请求全部 409，服务器强制人工验证。自动签到纯无人值守无法通过该步骤。
-
-## 网页登录自动捕捉 Cookie
-
-
-- 新增登录方式 **「Loomy 网页登录（自动捕捉 Cookie）」**：在系统默认浏览器完成 Loomy 网页登录（手机短信/微信 + 极验滑块），插件临时接管 `HKCU\Software\Classes\loomy-desktop\shell\open\command` 为本地回调转发器，自动捕获浏览器跳转的 `loomy-desktop://auth/callback`，校验 state/request_id 后走 `/api/auth/desktop/token` 换到 `Set-Cookie: loomy_web_session`，再 `buildAuthFromCookie` 完成登录；正常完成/取消/超时/进程退出恢复原协议处理器并清理临时文件。无需 CDP/自动化浏览器，也不依赖读取浏览器 Cookie 库。
-- 实测服务端 `POST /api/auth/desktop/requests` 对 `http://127.0.0.1:<port>/auth/callback`、`http://localhost:...` 均返回 400 `INVALID_CLIENT`（客户端或回调地址未登记），只接受 `loomy-desktop://auth/callback`，因此采用协议处理器转发回调。
-- 登录方式现有 4 个：短信验证码 / 网页登录（自动捕捉）/ 令牌粘贴 / Cookie 粘贴；测试 273 pass / 0 fail / 2029 expect / 18 files。
-
-## 未发布（前一条） — 自动签到改为社区插件同款网页签到
-
-- 自动签到（`auth.checkin`）照抄社区插件 `@magpie-community/opencode-loomy-auth` 的 `checkin`：用 `loomy_web_session` Cookie 直接 `POST /api/workspace/points/daily-check-in {businessDate: 北京时间当天}`，`redirect:'manual'`，20s 超时；严格校验 `success===true`、`status==='claimed'`、`businessDate===当天` 后才返回 `done`（`until` 取 `resetsAt`），不返回 `credit`。
-- 自动签到不再先读积分摘要、不再附 Bearer/设备证据、不再走 Geetest/设备证据同意分支，也不会返回 `captcha`；需要网页会话 Cookie，没有则明确失败并提示用 Cookie 粘贴方式补登录。
-- 手动签到（`loomy-checkin` 卡片动作）保持原逻辑与验证页。测试更新为 268 pass / 0 fail / 2003 expect / 17 files。
+- 新增登录方式 **「Loomy 网页登录（自动捕捉 Cookie）」**：在系统默认浏览器完成 Loomy 网页登录（手机短信/微信 + 极验滑块），插件临时接管 `HKCU\Software\Classes\loomy-desktop\shell\open\command` 为本地回调转发器，自动捕获浏览器跳转的 `loomy-desktop://auth/callback`，校验 state/request_id 后走 `/api/auth/desktop/token` 换到 `Set-Cookie: loomy_web_session`，再 `buildAuthFromCookie` 完成登录；正常完成/取消/超时/进程退出恢复原协议处理器并清理临时文件。
+- 实测服务端 `POST /api/auth/desktop/requests` 对本地 http 回调均返回 400 `INVALID_CLIENT`，只接受 `loomy-desktop://auth/callback`，因此采用协议处理器转发回调。登录方式现有 4 个：短信验证码 / 网页登录（自动捕捉）/ 令牌粘贴 / Cookie 粘贴。
+- 自动签到（`auth.checkin`）照抄社区插件 `@magpie-community/opencode-loomy-auth` 的 `checkin`：用 `loomy_web_session` Cookie 直接 `POST /api/workspace/points/daily-check-in {businessDate: 北京时间当天}`，`redirect:'manual'`，20s 超时；严格校验 `success===true`、`status==='claimed'`、`businessDate===当天` 后才返回 `done`（`until` 取 `resetsAt`），不返回 `credit`；没有网页会话 Cookie 时明确失败并提示用 Cookie 粘贴补登录。
+- 自动签到收到 409 `FREE_REWARD_VERIFICATION_REQUIRED`（服务端强制极验）时返回 `outcome:'captcha'` 与下一北京时间零点 `until`，提示点账号卡片「立即签到」完成滑块；不自动弹窗/创建验证会话。2026-12-28 真实复现：仅 Cookie、加 Origin/Referer/UA/`X-Loomy-Client`、加 Bearer、加 287 字符设备证据头四种请求全部 409。
+- `openInDefaultBrowser` 在 Windows 上改用 `ComSpec` / `%SystemRoot%\System32\cmd.exe` 绝对路径启动，避免 magpie 进程 PATH 缺少 cmd 时验证页/登录页静默打不开。真实复测：手动签到验证页在默认 Edge 打开，完成滑块后服务端返回「签到成功，获得 2000 每日积分」，积分摘要 `daily:2000, dailyCheckIn.status:"claimed", businessDate:"2026-12-28"`。
+- 测试 274 pass / 0 fail / 2036 expect / 18 files；`check.mjs` 19 项通过，插件加载检查与隐私扫描通过。
 
 ## 已归档 — 后台签到静默与验证页脚本修复
 
