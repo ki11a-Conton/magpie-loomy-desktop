@@ -1,4 +1,5 @@
 import http from 'node:http'
+import path from 'node:path'
 import { randomToken } from './util.mjs'
 
 export function escapeHtml(value) {
@@ -111,11 +112,12 @@ export function randomSessionId() {
   return randomToken(18)
 }
 
-export async function openInDefaultBrowser(url) {
+export async function openInDefaultBrowser(url, { env = process.env } = {}) {
   try {
     const { spawn } = await import('node:child_process')
     if (process.platform === 'win32') {
-      const child = spawn('cmd', ['/c', 'start', '', url], { stdio: 'ignore', detached: true })
+      const shell = env.ComSpec || path.win32.join(env.SystemRoot || env.windir || 'C:\\Windows', 'System32', 'cmd.exe')
+      const child = spawn(shell, ['/c', 'start', '', url], { stdio: 'ignore', detached: true, env })
       child.on('error', () => {})
       child.unref()
       return true

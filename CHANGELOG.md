@@ -2,7 +2,13 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/)。
 
-## 未发布 — 签到 409 明确为待人工验证
+## 未发布 — 默认浏览器改用绝对路径 cmd.exe
+
+- `openInDefaultBrowser` 在 Windows 上优先用 `ComSpec` / `%SystemRoot%\System32\cmd.exe` 绝对路径启动 `start "" <url>`，避免 magpie 进程 PATH 缺少 cmd 时验证页/登录页静默打不开（`spawn('cmd')` 的 ENOENT 曾被吞掉）。
+- 真实复测（2026-12-28）：手动签到验证页在默认 Edge 打开，完成滑块后服务端返回「签到成功，获得 2000 每日积分」，积分摘要 `daily:2000, dailyCheckIn.status:"claimed", businessDate:"2026-12-28"`。
+
+## 未发布（前一条） — 签到 409 明确为待人工验证
+
 
 - 自动签到收到 409 `FREE_REWARD_VERIFICATION_REQUIRED` 时返回 `outcome:'captcha'` 与下一北京时间零点 `until`，提示用户点账号卡片「立即签到」完成极验滑块；不再把强制人机验证显示成普通 HTTP 409 失败，也不自动弹窗/创建验证会话。
 - 2026-12-28 真实复现：带网页 Cookie 的账号签到返回 409（含 `verificationId`/`captchaId`/`expiresAt`）；仅 Cookie、加 Origin/Referer/UA/`X-Loomy-Client`、加 Bearer、加设备证据头四种请求全部 409，服务器强制人工验证。自动签到纯无人值守无法通过该步骤。
