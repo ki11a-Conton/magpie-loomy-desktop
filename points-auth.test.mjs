@@ -34,12 +34,19 @@ test('model-only sign-in stays valid on a temporary points failure', async () =>
   expect(calls).toBe(1)
   const checkin = await service.autoCheckin(() => modelAuth)
   expect(checkin.outcome).toBe('failed')
+  expect(checkin.message).toContain('loomy_web_session')
 })
 
 test('expired web cookie does not invalidate a valid model session', async () => {
-  const service = createPointsService({ clientFor: () => ({ pointsSummary: async () => { throw new LoomyApiError('请先登录', { status: 401, code: 'UNAUTHENTICATED' }) } }) })
+  const service = createPointsService({
+    clientFor: () => ({ pointsSummary: async () => { throw new LoomyApiError('请先登录', { status: 401, code: 'UNAUTHENTICATED' }) } }),
+    fetchImpl: async () => Response.json({ success: false, error: '请先登录' }, { status: 401 }),
+  })
   const auth = { ...modelAuth, cookie: 'loomy_web_session=expired' }
   expect((await service.usage(auth)).signIn).toBe('kept')
-  expect((await service.autoCheckin(() => auth)).signIn).toBe('kept')
+  const checkin = await service.autoCheckin(() => auth)
+  expect(checkin.outcome).toBe('failed')
+  expect(checkin.message).toContain('HTTP 401')
+  expect(checkin.signIn).toBeUndefined()
   expect((await service.action(() => auth, {}, { id: 'loomy-checkin' })).signIn).toBe('kept')
 })

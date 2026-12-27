@@ -2,7 +2,13 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/)。
 
-## 未发布 — 后台签到静默与验证页脚本修复
+## 未发布 — 自动签到改为社区插件同款网页签到
+
+- 自动签到（`auth.checkin`）照抄社区插件 `@magpie-community/opencode-loomy-auth` 的 `checkin`：用 `loomy_web_session` Cookie 直接 `POST /api/workspace/points/daily-check-in {businessDate: 北京时间当天}`，`redirect:'manual'`，20s 超时；严格校验 `success===true`、`status==='claimed'`、`businessDate===当天` 后才返回 `done`（`until` 取 `resetsAt`），不返回 `credit`。
+- 自动签到不再先读积分摘要、不再附 Bearer/设备证据、不再走 Geetest/设备证据同意分支，也不会返回 `captcha`；需要网页会话 Cookie，没有则明确失败并提示用 Cookie 粘贴方式补登录。
+- 手动签到（`loomy-checkin` 卡片动作）保持原逻辑与验证页。测试更新为 268 pass / 0 fail / 2003 expect / 17 files。
+
+## 已归档 — 后台签到静默与验证页脚本修复
 
 - 自动签到遇到服务端人工验证要求时仅返回待验证提示，不创建验证会话、不打开浏览器，即使旧自动弹窗开关启用也不弹出。
 - 按Magpie契约返回 `captcha` 而非 `failed`，并返回下一北京时间零点 `until`，避免把待验证误报为网络失败反复重试。2026-12-28真实复现：每日余额0、待签到、上游要求Geetest，未领取成功。

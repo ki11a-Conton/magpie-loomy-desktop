@@ -1,11 +1,14 @@
 import {
+  COOKIE_NAME,
   REWARD_VERIFICATION_INVALID,
   REWARD_VERIFICATION_REQUIRED,
+  WORKSPACE_BASE,
 } from './constants.mjs'
 import { LoomyApiError, rewardChallengeFrom } from './errors.mjs'
 import { GeetestServer } from './geetest-server.mjs'
 import { openInDefaultBrowser } from './local-server.mjs'
 import { beijingDateString, clipText, isPlainObject, nextBeijingMidnightIso } from './util.mjs'
+import { normalizeCookie } from './workspace.mjs'
 
 export const CHECKIN_ACTION_ID = 'loomy-checkin'
 export const CHECKIN_ACTION = Object.freeze({
@@ -13,6 +16,28 @@ export const CHECKIN_ACTION = Object.freeze({
   label: '立即签到',
   labels: { zh: '立即签到', 'zh-TW': '立即簽到', en: 'Check in now' },
 })
+const CHECKIN_TIMEOUT_MS = 20_000
+const NO_WEB_SESSION = '未签到：Loomy 的每日签到要用网页会话 loomy_web_session，这个账号没有。请在 loomy.xunfei.cn 网页登录，从浏览器 Cookie 复制 loomy_web_session 的值，用「Loomy 网页 Cookie 粘贴（loomy_web_session）」重新登录'
+
+function webSessionValue(auth) {
+  const raw = String(auth?.cookie || auth?.refresh || '').trim()
+  if (!raw) return ''
+  const normalized = normalizeCookie(raw)
+  const match = new RegExp(`(?:^|;\\s*)${COOKIE_NAME}=([^;]*)`).exec(normalized)
+  const value = (match ? match[1] : '').trim()
+  if (!value || /[\s;,"\\\x00-\x1f\x7f]/.test(value)) return ''
+  return value
+}
+
+function webSaid(payload, text) {
+  const e = payload?.error
+  const words = [typeof e === 'string' ? e : e?.code, e?.message, payload?.code, payload?.message, payload?.msg]
+    .filter((x) => (typeof x === 'string' && x.trim()) || typeof x === 'number')
+    .map((x) => String(x).trim())
+  if (words.length) return [...new Set(words)].join(' ')
+  const said = String(text ?? '').replace(/\s+/g, ' ').trim()
+  return said.length > 200 ? `${said.slice(0, 200).trimEnd()}…` : said
+}
 
 function numberOrNull(value) {
   if (value === null || value === undefined || typeof value === 'boolean' || (typeof value === 'string' && !value.trim())) return null
@@ -164,6 +189,7 @@ export function createPointsService({
   openUrl = openInDefaultBrowser,
   geetest = null,
   now = Date.now,
+  fetchImpl = fetch,
 } = {}) {
   const verifyServer = geetest || new GeetestServer({ log, now })
   const usageCache = new Map()
@@ -286,50 +312,41 @@ export function createPointsService({
 
   async function autoCheckin(getAuth, _provider, options = {}) {
     const auth = await Promise.resolve().then(() => getAuth()).catch(() => null)
-    if (!auth || (!auth.cookie && !auth.refresh && !modelSessionUsable(auth))) {
-      return { outcome: 'ineligible', ...webSessionIssue(auth) }
-    }
-    const client = clientFor(auth)
-    const signal = options?.signal
+    if (!auth || !auth.access) return { outcome: 'failed', message: 'Loomy：未登录' }
+    const cookie = webSessionValue(auth)
+    if (!cookie) return { outcome: 'failed', message: NO_WEB_SESSION }
+    const date = beijingDateString(new Date(now()))
+    const base = String(auth.workspaceBase || WORKSPACE_BASE).replace(/\/+$/, '')
+    let res
     try {
-      const summary = await readSummary(auth, { signal })
-      const today = beijingDateString(new Date(now()))
-      if (summary.dailyCheckIn?.status === 'claimed' && summary.dailyCheckIn.businessDate === today) {
-        return {
-          outcome: 'done',
-          message: `今日已签到（每日积分 ${summary.daily ?? '?'}，永久积分 ${summary.permanent ?? '?'}，总积分 ${summary.total ?? '?'}）`,
-        }
-      }
-      const expectedAvailable = summary.dailyCheckIn?.status === 'available'
-      const result = await claimWithEvidence({
-        auth, client, businessDate: today, allowEvidence: true, allowInteractive: false, expectedAvailable, signal,
+      const timeout = AbortSignal.timeout(CHECKIN_TIMEOUT_MS)
+      res = await fetchImpl(`${base}/api/workspace/points/daily-check-in`, {
+        method: 'POST',
+        headers: { Cookie: `${COOKIE_NAME}=${cookie}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ businessDate: date }),
+        redirect: 'manual',
+        signal: options?.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
       })
-      if (result.kind === 'claimed') {
-        return { outcome: 'claimed', credit: result.amount ?? undefined, message: result.message }
-      }
-      if (result.kind === 'done') {
-        return { outcome: 'done', message: result.message }
-      }
-      if (result.kind === 'auth-expired') {
-        return { outcome: 'failed', ...webSessionIssue(auth) }
-      }
-      if (result.kind === 'needs-verification') {
-        return {
-          outcome: 'captcha',
-          until: nextBeijingMidnightIso(now()),
-          message: '签到待安全验证；后台任务已暂停，不会弹窗或反复重试。完成一次人工验证后可继续签到',
-        }
-      }
-      if (result.kind === 'evidence-required' || result.kind === 'consent-required') {
-        return {
-          outcome: 'failed',
-          message: `今日签到被风控要求设备证据（${result.message}）。请点账号卡片上的「立即签到」完成设备证据同意`,
-        }
-      }
-      return { outcome: 'failed', message: result.message || '签到失败' }
-    } catch (error) {
-      if (isAuthError(error)) return { outcome: 'failed', ...webSessionIssue(auth) }
-      return { outcome: 'failed', message: clipText(error?.message ?? error, 240) }
+    } catch (e) {
+      return { outcome: 'failed', message: `每日签到请求失败：${e?.message ?? e}` }
+    }
+    const text = await res.text().catch(() => '')
+    let payload = null
+    try { payload = JSON.parse(text) } catch { }
+    const said = webSaid(payload, text)
+    if (res.status === 401 || (res.status >= 300 && res.status < 400)) {
+      return { outcome: 'failed', message: `未签到：Loomy 网页签到返回 HTTP ${res.status}，网页会话 loomy_web_session 多半已失效，请在网页重新登录后复制新的值（Loomy 网页 Cookie 粘贴）${said ? `（${said}）` : ''}` }
+    }
+    if (!res.ok) return { outcome: 'failed', message: `未签到：Loomy 网页签到返回 HTTP ${res.status}${said ? `：${said}` : ''}` }
+    const day = payload?.data?.dailyCheckIn
+    if (payload?.success !== true || day?.status !== 'claimed' || day?.businessDate !== date) {
+      return { outcome: 'failed', message: `未确认今日（${date}）签到：Loomy 回答 ${text.replace(/\s+/g, ' ').trim().slice(0, 200) || '空'}` }
+    }
+    const amount = numberOrNull(day.amount)
+    return {
+      outcome: 'done',
+      message: `今日（${date}）签到已确认${amount != null ? `：每日赠送 ${amount} 积分` : ''}`,
+      ...(typeof day.resetsAt === 'string' && day.resetsAt ? { until: day.resetsAt } : {}),
     }
   }
 

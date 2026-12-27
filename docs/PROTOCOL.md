@@ -104,15 +104,16 @@
 
 - 2026-12-27真实接口确认每日签到奖励2000；卡片优先显示接口 `dailyCheckIn.amount`，缺失时以2000作说明，不覆盖实际余额。`daily` 是剩余量，永久积分独立且不按日重置，总积分优先取 `available`，缺失时为两类余额之和。
 - 每日重置时刻优先取 `dailyCheckIn.resetsAt`，缺失时为下一北京时间00:00，卡片显示具体日期和北京时间，重置不等于自动签到领取。
-- 模型令牌与网页 Cookie 是两套登录态，但服务端积分与签到接口同时接受 `Authorization: Bearer <access>` 或 `token`。实测无鉴权401，Bearer摘要200（永久11467、每日1997、奖励2000），Bearer签到POST200 claimed 2000；令牌当Cookie仍401。插件使用Bearer，因此账号登录即可使用积分与签到，不需要手动Cookie；非验证过的工作区路由不附Bearer。
+- 模型令牌与网页 Cookie 是两套登录态，但服务端积分与签到接口同时接受 `Authorization: Bearer <access>` 或 `token`。实测无鉴权401，Bearer摘要200（永久11467、每日1997、奖励2000），Bearer签到POST200 claimed 2000；令牌当Cookie仍401。积分摘要与手动签到使用Bearer；非验证过的工作区路由不附Bearer。
 - `GET /api/workspace/auth/points-summary` → `{permanent, daily, dailyCheckIn:{status, amount, businessDate, resetsAt}, available?}`；缺失 `available` 时用 `permanent + daily`。界面显示三个窗口：每日积分 / 永久积分 / 全部总积分。
 - 额度只从官方 `points-summary` 读取，不再用消费账本回退反推余额。缺失字段保持未知，临时失败保留登录态；总余额参与路由，每日和永久分项仅展示。固定寿命短信令牌不能假续期，到期后需再次账号登录。
 - 账号卡片最多四个动作：导出账号排第一，其后签到、奖励任务、可选身份轮换。导出使用共享模块，只有用户点击动作才读取账号库，模型请求路径不读写账号库；会话续期只在进程内采用新令牌，持久化由宿主 refresh 钩子承担。
 - `POST /api/workspace/points/daily-check-in` body `{businessDate: 北京日期}`；已签时幂等返回 `{dailyCheckIn:{status:"claimed", amount, businessDate, resetsAt}}`。
 - 需要安全验证时返回 `FREE_REWARD_VERIFICATION_REQUIRED`，带 `captcha` 材料（极验 Geetest v4，`initGeetest4({product:'bind'})`）；验证结果提交
   `POST /api/workspace/points/reward-verification/verify` 后用 `X-Loomy-Reward-Verification: <verificationId>` 重放签到。
-- 自动签到遇到该要求只返回提示，不创建验证页面或启动浏览器。只有用户主动手动签到才进入验证页；页面加载 `https://static.geetest.com/v4/gt4.js`，并显示脚本加载失败或超时原因。修复脚本遗漏不等于自动通过验证码。
-- 插件只在调用前摘要明确 `available` 且本次返回 `claimed` 时才报 `claimed + credit`，否则报 `done`，不虚报领取。
+- 自动签到照抄社区插件 `@magpie-community/opencode-loomy-auth` 的 `checkin`：不读积分摘要、不附 Bearer/设备证据，只用网页会话 `Cookie: loomy_web_session=<值>` + `Content-Type: application/json`，body `{"businessDate":"<北京时间 YYYY-MM-DD>"}`，`redirect:'manual'`，20s 超时（并跟随宿主取消信号）。`401` 或 `3xx` 报网页会话多半已失效（不改模型登录态 `signIn`）；其它非 2xx 报 HTTP 状态与上游错误码/文案；HTTP 200 必须 `success === true && data.dailyCheckIn.status === 'claimed' && businessDate === 当天` 才返回 `{outcome:'done', until: resetsAt, message:'今日（日期）签到已确认：每日赠送 N 积分'}`，否则报「未确认今日签到」。不返回 `credit`：回复只说明当天状态，无法证明本次调用带来了积分。没有 `loomy_web_session` 直接失败并提示用「Loomy 网页 Cookie 粘贴」补登录。
+- 自动签到不会遇到安全验证流程：服务端要求验证时按普通非 2xx 失败返回，不创建验证页面、不启动浏览器、不重试。只有用户主动手动签到才进入验证页；页面加载 `https://static.geetest.com/v4/gt4.js`，并显示脚本加载失败或超时原因。修复脚本遗漏不等于自动通过验证码。
+- 手动签到（账号卡片 `loomy-checkin`）保持原逻辑：只在调用前摘要明确 `available` 且本次返回 `claimed` 时才报 `claimed + credit`，否则报 `done`，不虚报领取。
 
 ## 6. 设备证据（腾讯图灵盾）
 

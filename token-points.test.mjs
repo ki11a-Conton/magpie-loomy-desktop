@@ -17,10 +17,12 @@ test('model token authenticates points and daily checkin without cookie', async 
   }
 })
 
-test('model-only account reads real balances and supports auto checkin', async () => {
+test('model-only account reads real balances; auto checkin still needs the web session cookie', async () => {
   const date = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date())
   const service = createPointsService({ clientFor: () => ({ pointsSummary: async () => ({ permanent: 10, daily: 2000, dailyCheckIn: { status: 'claimed', amount: 2000, businessDate: date } }) }) })
   const auth = { access: 'valid', expires: Date.now() + 60000 }
   expect((await service.usage(auth)).windows.map(w => w.balance)).toEqual([2000, 10, 2010])
-  expect((await service.autoCheckin(() => auth)).outcome).toBe('done')
+  const checkin = await service.autoCheckin(() => auth)
+  expect(checkin.outcome).toBe('failed')
+  expect(checkin.message).toContain('loomy_web_session')
 })
