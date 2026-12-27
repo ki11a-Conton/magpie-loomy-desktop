@@ -451,7 +451,7 @@ describe('check-in flows', () => {
     })
     const result = await service.autoCheckin(async () => baseAuth())
     expect(result.signIn).toBe('kept')
-    expect(result.message).toContain('网页')
+    expect(result.message).toContain('鉴权失败')
   })
 
   test('auto checkin opens the Geetest page when enabled and reports it', async () => {

@@ -102,11 +102,11 @@
 
 ## 5. 积分与签到
 
-- 当前用户报告每日签到奖励改为2000；卡片优先显示接口 `dailyCheckIn.amount`，缺失时以2000作说明，不覆盖实际余额。`daily` 是剩余量，永久积分独立且不按日重置，总积分优先取 `available`，缺失时为两类余额之和。
+- 2026-12-27真实接口确认每日签到奖励2000；卡片优先显示接口 `dailyCheckIn.amount`，缺失时以2000作说明，不覆盖实际余额。`daily` 是剩余量，永久积分独立且不按日重置，总积分优先取 `available`，缺失时为两类余额之和。
 - 每日重置时刻优先取 `dailyCheckIn.resetsAt`，缺失时为下一北京时间00:00，卡片显示具体日期和北京时间，重置不等于自动签到领取。
-- 模型令牌与网页 Cookie 是两套登录态。当前同账号只读对照模型目录200、无Cookie积分摘要401；只因网页积分/签到401不能标坏有效模型登录。需补 `loomy_web_session` 才能查询真实余额和签到；未过期模型令牌无Cookie时不能假续期，也不提前判过期。
+- 模型令牌与网页 Cookie 是两套登录态，但服务端积分与签到接口同时接受 `Authorization: Bearer <access>` 或 `token`。实测无鉴权401，Bearer摘要200（永久11467、每日1997、奖励2000），Bearer签到POST200 claimed 2000；令牌当Cookie仍401。插件使用Bearer，因此账号登录即可使用积分与签到，不需要手动Cookie；非验证过的工作区路由不附Bearer。
 - `GET /api/workspace/auth/points-summary` → `{permanent, daily, dailyCheckIn:{status, amount, businessDate, resetsAt}, available?}`；缺失 `available` 时用 `permanent + daily`。界面显示三个窗口：每日积分 / 永久积分 / 全部总积分。
-- 额度只从官方 `points-summary` 读取，不再用消费账本回退反推余额；缺少网页 Cookie 时可能无法显示额度。缺失字段保持未知，临时失败保留登录态；总余额参与路由，每日和永久分项仅展示。
+- 额度只从官方 `points-summary` 读取，不再用消费账本回退反推余额。缺失字段保持未知，临时失败保留登录态；总余额参与路由，每日和永久分项仅展示。固定寿命短信令牌不能假续期，到期后需再次账号登录。
 - 账号卡片最多四个动作：导出账号排第一，其后签到、奖励任务、可选身份轮换。导出使用共享模块，只有用户点击动作才读取账号库，模型请求路径不读写账号库；会话续期只在进程内采用新令牌，持久化由宿主 refresh 钩子承担。
 - `POST /api/workspace/points/daily-check-in` body `{businessDate: 北京日期}`；已签时幂等返回 `{dailyCheckIn:{status:"claimed", amount, businessDate, resetsAt}}`。
 - 需要安全验证时返回 `FREE_REWARD_VERIFICATION_REQUIRED`，带 `captcha` 材料（极验 Geetest v4，`initGeetest4({product:'bind'})`）；验证结果提交

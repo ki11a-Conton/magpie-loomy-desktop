@@ -8,7 +8,7 @@ import {
 } from './src/constants.mjs'
 import { EvidenceManager } from './src/evidence.mjs'
 import { startPasteLogin, toAuthSuccess } from './src/login.mjs'
-import { startSmsLogin, normalizePhone, webSessionInput } from './src/account-login.mjs'
+import { startSmsLogin, normalizePhone } from './src/account-login.mjs'
 import { fallbackModels, fetchModelCatalog, withFreeModel } from './src/models.mjs'
 import { createPointsService, CHECKIN_ACTION, _internal as pointsInternal } from './src/points.mjs'
 import { createModelFetch } from './src/proxy.mjs'
@@ -53,6 +53,7 @@ function LoomyDesktopAuthPlugin(input = {}) {
   const clientFor = (auth) => new WorkspaceClient({
     baseUrl: auth?.workspaceBase || WORKSPACE_BASE,
     cookie: authCookie(auth),
+    access: auth?.access || '',
     spoofKey: auth?.userId || auth?.accountId || '',
   })
   let modelSidecar = null
@@ -103,18 +104,6 @@ function LoomyDesktopAuthPlugin(input = {}) {
             key: 'phone',
             message: '手机号（中国大陆 11 位）',
             validate: (v) => (normalizePhone(v) ? undefined : '请填写 11 位中国大陆手机号'),
-          },
-          {
-            type: 'password',
-            key: 'webSession',
-            message: '网页会话 loomy_web_session（可选；积分/签到要用：loomy.xunfei.cn 网页登录后从浏览器 Cookie 复制）',
-            required: false,
-            validate: (v) => {
-              const raw = String(v ?? '').trim()
-              if (!raw) return undefined
-              const parsed = webSessionInput(raw)
-              return parsed.error || undefined
-            },
           },
         ],
         authorize: async (inputs) => startSmsLogin({ inputs, fetchImpl: fetch, log }),

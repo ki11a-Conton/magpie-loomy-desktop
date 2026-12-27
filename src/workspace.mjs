@@ -50,9 +50,10 @@ export function sessionCookieFromHeaders(headers) {
 }
 
 export class WorkspaceClient {
-  constructor({ baseUrl = WORKSPACE_BASE, cookie = '', fetchImpl = fetch, timeoutMs = DEFAULT_TIMEOUT_MS, clientHeader = CLIENT_HEADER, spoofKey = '' } = {}) {
+  constructor({ baseUrl = WORKSPACE_BASE, cookie = '', access = '', fetchImpl = fetch, timeoutMs = DEFAULT_TIMEOUT_MS, clientHeader = CLIENT_HEADER, spoofKey = '' } = {}) {
     this.baseUrl = String(baseUrl).replace(/\/+$/, '')
     this.cookie = normalizeCookie(cookie)
+    this.access = access
     this.fetch = fetchImpl
     this.timeoutMs = timeoutMs
     this.clientHeader = clientHeader
@@ -71,6 +72,7 @@ export class WorkspaceClient {
       Accept: 'application/json',
       ...(this.clientHeader && clientHeader ? { 'X-Loomy-Client': effectiveClientHeader } : {}),
       ...(this.cookie ? { Cookie: this.cookie } : {}),
+      ...(this.access && ['auth/points-summary', 'points/daily-check-in', 'points/reward-verification/verify'].includes(path) ? { Authorization: `Bearer ${this.access}` } : {}),
       ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       ...(verb !== 'GET' && verb !== 'HEAD' && origin ? { Origin: new URL(this.baseUrl).origin } : {}),
       ...headers,

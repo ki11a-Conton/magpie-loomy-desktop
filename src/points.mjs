@@ -184,18 +184,14 @@ export function createPointsService({
 
   function webSessionIssue(auth) {
     return {
-      message: '积分与签到需要有效的网页会话 loomy_web_session；请补充或更新网页 Cookie，模型登录不受影响',
+      message: '积分或签到鉴权失败；请确认当前账号会话有效，尚未过期的模型登录保持不变',
       signIn: modelSessionUsable(auth) ? 'kept' : 'expired',
     }
   }
 
   async function usage(auth, { signal } = {}) {
-    if (!auth || (!auth.cookie && !auth.refresh && !auth.access)) {
+    if (!auth || (!auth.cookie && !auth.refresh && !modelSessionUsable(auth))) {
       return { error: '请先登录 Loomy Agent', windows: [], signIn: 'expired' }
-    }
-    if (!auth.cookie && !auth.refresh) {
-      const issue = webSessionIssue(auth)
-      return { error: issue.message, windows: [], signIn: issue.signIn }
     }
     const key = summaryCacheKey(auth)
     const cached = usageCache.get(key)
@@ -290,7 +286,7 @@ export function createPointsService({
 
   async function autoCheckin(getAuth, _provider, options = {}) {
     const auth = await Promise.resolve().then(() => getAuth()).catch(() => null)
-    if (!auth || (!auth.cookie && !auth.refresh)) {
+    if (!auth || (!auth.cookie && !auth.refresh && !modelSessionUsable(auth))) {
       return { outcome: 'ineligible', ...webSessionIssue(auth) }
     }
     const client = clientFor(auth)
@@ -344,7 +340,7 @@ export function createPointsService({
 
   async function manualCheckin(getAuth) {
     const auth = await Promise.resolve().then(() => getAuth()).catch(() => null)
-    if (!auth || (!auth.cookie && !auth.refresh)) {
+    if (!auth || (!auth.cookie && !auth.refresh && !modelSessionUsable(auth))) {
       return webSessionIssue(auth)
     }
     const client = clientFor(auth)

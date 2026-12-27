@@ -24,17 +24,16 @@ test('model-only token is usable during pre-expiry renewal lead', async () => {
   expect(await sessions.ensureModelSession(auth)).toBe(auth)
 })
 
-test('model-only sign-in stays valid when web points require a cookie', async () => {
+test('model-only sign-in stays valid on a temporary points failure', async () => {
   let calls = 0
-  const service = createPointsService({ clientFor: () => { calls += 1; throw new Error('no web cookie') } })
+  const service = createPointsService({ clientFor: () => ({ pointsSummary: async () => { calls += 1; throw new Error('temporary points outage') } }) })
   const result = await service.usage(modelAuth)
   expect(result.signIn).toBe('kept')
-  expect(result.error).toContain('网页')
+  expect(result.error).toContain('积分查询失败')
   expect(result.error).not.toContain('重新登录')
-  expect(calls).toBe(0)
+  expect(calls).toBe(1)
   const checkin = await service.autoCheckin(() => modelAuth)
-  expect(checkin.signIn).toBe('kept')
-  expect(checkin.message).toContain('网页')
+  expect(checkin.outcome).toBe('failed')
 })
 
 test('expired web cookie does not invalidate a valid model session', async () => {

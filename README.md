@@ -1,6 +1,6 @@
 # Loomy Agent 插件 · 免费模型版
 
-magpie / OpenCode 供应商插件，provider id `loomy-desktop`，版本 **0.7.3**。
+magpie / OpenCode 供应商插件，provider id `loomy-desktop`，版本 **0.7.4**。
 
 ## 安装
 
@@ -12,11 +12,12 @@ magpie plugin add git+ssh://git@github.com/providers-aaaa/magpie-loomy-desktop-f
 
 ## 登录
 
-- **短信验证码**：手机号 → 6 位验证码；可附网页 Cookie 以使用积分和签到。
+- **短信验证码（推荐）**：手机号 → 6 位验证码；模型、积分查询和每日签到共用账号令牌，无需手动 Cookie。
 - **登录令牌**：网页授权后粘贴桌面端回调链接。
 - **网页 Cookie**：粘贴 `loomy_web_session` 值或 Cookie 头。
 
 短信模型会话固定有效期，缺少网页 Cookie 时无法自动续期。
+每日签到奖励当前实测2000积分，按北京时间00:00重置并需领取；卡片区分每日剩余、永久及总积分。
 
 ## 模型与能力
 
