@@ -16,7 +16,8 @@ test('automatic checkin never opens a verification window', async () => {
     openUrl: () => { opened += 1; return true },
   })
   const result = await service.autoCheckin(() => ({ access: 'token', expires: Date.now() + 60000 }))
-  expect(result.outcome).toBe('failed')
+  expect(result.outcome).toBe('captcha')
+  expect(Date.parse(result.until)).toBeGreaterThan(Date.now())
   expect(result.message).toContain('安全验证')
   expect(result.url).toBeUndefined()
   expect(created).toBe(0)

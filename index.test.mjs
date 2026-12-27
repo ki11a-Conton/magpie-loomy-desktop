@@ -439,8 +439,8 @@ describe('check-in flows', () => {
       }),
     })
     const result = await service.autoCheckin(async () => baseAuth())
-    expect(result.outcome).toBe('failed')
-    expect(result.message).toContain('立即签到')
+    expect(result.outcome).toBe('captcha')
+    expect(result.message).toContain('人工验证')
   })
 
   test('auto checkin keeps a valid model sign-in on workspace 401', async () => {
@@ -472,7 +472,7 @@ describe('check-in flows', () => {
     process.env.LOOMY_DESKTOP_AUTO_OPEN_VERIFY = '1'
     try {
       const result = await service.autoCheckin(async () => baseAuth())
-      expect(result.outcome).toBe('failed')
+      expect(result.outcome).toBe('captcha')
       expect(result.url).toBeUndefined()
       expect(opened).toHaveLength(0)
       expect(result.message).toContain('安全验证')

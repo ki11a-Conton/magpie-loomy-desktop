@@ -315,8 +315,9 @@ export function createPointsService({
       }
       if (result.kind === 'needs-verification') {
         return {
-          outcome: 'failed',
-          message: '今日签到需要安全验证（极验 Geetest），后台任务不会打开浏览器；请主动点「立即签到」完成验证',
+          outcome: 'captcha',
+          until: nextBeijingMidnightIso(now()),
+          message: '签到待安全验证；后台任务已暂停，不会弹窗或反复重试。完成一次人工验证后可继续签到',
         }
       }
       if (result.kind === 'evidence-required' || result.kind === 'consent-required') {
