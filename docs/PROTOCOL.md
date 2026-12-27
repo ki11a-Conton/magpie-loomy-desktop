@@ -111,6 +111,7 @@
 - `POST /api/workspace/points/daily-check-in` body `{businessDate: 北京日期}`；已签时幂等返回 `{dailyCheckIn:{status:"claimed", amount, businessDate, resetsAt}}`。
 - 需要安全验证时返回 `FREE_REWARD_VERIFICATION_REQUIRED`，带 `captcha` 材料（极验 Geetest v4，`initGeetest4({product:'bind'})`）；验证结果提交
   `POST /api/workspace/points/reward-verification/verify` 后用 `X-Loomy-Reward-Verification: <verificationId>` 重放签到。
+- 自动签到遇到该要求只返回提示，不创建验证页面或启动浏览器。只有用户主动手动签到才进入验证页；页面加载 `https://static.geetest.com/v4/gt4.js`，并显示脚本加载失败或超时原因。修复脚本遗漏不等于自动通过验证码。
 - 插件只在调用前摘要明确 `available` 且本次返回 `claimed` 时才报 `claimed + credit`，否则报 `done`，不虚报领取。
 
 ## 6. 设备证据（腾讯图灵盾）

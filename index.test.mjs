@@ -454,7 +454,7 @@ describe('check-in flows', () => {
     expect(result.message).toContain('鉴权失败')
   })
 
-  test('auto checkin opens the Geetest page when enabled and reports it', async () => {
+  test('auto checkin never opens the Geetest page even with the legacy flag', async () => {
     const opened = []
     const service = createPointsService({
       openUrl: (url) => { opened.push(url); return true },
@@ -473,8 +473,8 @@ describe('check-in flows', () => {
     try {
       const result = await service.autoCheckin(async () => baseAuth())
       expect(result.outcome).toBe('failed')
-      expect(result.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/v\//)
-      expect(opened[0]).toBe(result.url)
+      expect(result.url).toBeUndefined()
+      expect(opened).toHaveLength(0)
       expect(result.message).toContain('安全验证')
     } finally {
       process.env.LOOMY_DESKTOP_AUTO_OPEN_VERIFY = '0'

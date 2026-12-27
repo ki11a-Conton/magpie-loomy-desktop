@@ -314,15 +314,9 @@ export function createPointsService({
         return { outcome: 'failed', ...webSessionIssue(auth) }
       }
       if (result.kind === 'needs-verification') {
-        if (String(process.env.LOOMY_DESKTOP_AUTO_OPEN_VERIFY ?? '1') !== '0') {
-          const page = await startGeetestVerification({
-            auth, client, challenge: result.challenge, today, expectedAvailable,
-          })
-          return { outcome: 'failed', message: page.message, url: page.url }
-        }
         return {
           outcome: 'failed',
-          message: '今日签到需要安全验证（极验 Geetest）：请到 magpie 的 Loomy Agent 账号卡片上点「立即签到」完成验证',
+          message: '今日签到需要安全验证（极验 Geetest），后台任务不会打开浏览器；请主动点「立即签到」完成验证',
         }
       }
       if (result.kind === 'evidence-required' || result.kind === 'consent-required') {

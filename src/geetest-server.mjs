@@ -1,6 +1,7 @@
 import { pageShell, readJsonBody, sendHtml, sendJson, startLocalServer } from './local-server.mjs'
 import { randomSessionId } from './local-server.mjs'
 import { clipText } from './util.mjs'
+import { GEETEST_SCRIPT_URL } from './constants.mjs'
 
 const SESSION_TTL_MS = 15 * 60 * 1000
 const SERVER_IDLE_CLOSE_MS = 20 * 60 * 1000
@@ -9,6 +10,7 @@ function verifyPage(sessionId) {
   const idJson = JSON.stringify(sessionId)
   return pageShell({
     title: 'Loomy 安全验证',
+    head: `<script async src="${GEETEST_SCRIPT_URL}" onerror="window.loomyGeetestLoadFailed=true"></script>`,
     body: `
       <h1>Loomy 安全验证</h1>
       <p id="msg">正在加载安全验证…</p>
@@ -23,6 +25,7 @@ function verifyPage(sessionId) {
           const started = Date.now();
           (function loop() {
             if (typeof window.initGeetest4 === 'function') return resolve();
+            if (window.loomyGeetestLoadFailed) return reject(new Error('Geetest 脚本加载失败，请检查网络或浏览器拦截后刷新页面'));
             if (Date.now() - started > 15000) return reject(new Error('Geetest 脚本加载超时'));
             setTimeout(loop, 200);
           })();
