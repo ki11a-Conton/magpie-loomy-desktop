@@ -102,6 +102,9 @@
 
 ## 5. 积分与签到
 
+- 当前用户报告每日签到奖励改为2000；卡片优先显示接口 `dailyCheckIn.amount`，缺失时以2000作说明，不覆盖实际余额。`daily` 是剩余量，永久积分独立且不按日重置，总积分优先取 `available`，缺失时为两类余额之和。
+- 每日重置时刻优先取 `dailyCheckIn.resetsAt`，缺失时为下一北京时间00:00，卡片显示具体日期和北京时间，重置不等于自动签到领取。
+- 模型令牌与网页 Cookie 是两套登录态。当前同账号只读对照模型目录200、无Cookie积分摘要401；只因网页积分/签到401不能标坏有效模型登录。需补 `loomy_web_session` 才能查询真实余额和签到；未过期模型令牌无Cookie时不能假续期，也不提前判过期。
 - `GET /api/workspace/auth/points-summary` → `{permanent, daily, dailyCheckIn:{status, amount, businessDate, resetsAt}, available?}`；缺失 `available` 时用 `permanent + daily`。界面显示三个窗口：每日积分 / 永久积分 / 全部总积分。
 - 额度只从官方 `points-summary` 读取，不再用消费账本回退反推余额；缺少网页 Cookie 时可能无法显示额度。缺失字段保持未知，临时失败保留登录态；总余额参与路由，每日和永久分项仅展示。
 - 账号卡片最多四个动作：导出账号排第一，其后签到、奖励任务、可选身份轮换。导出使用共享模块，只有用户点击动作才读取账号库，模型请求路径不读写账号库；会话续期只在进程内采用新令牌，持久化由宿主 refresh 钩子承担。

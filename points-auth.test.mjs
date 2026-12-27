@@ -1,0 +1,46 @@
+import { expect, test } from 'bun:test'
+import { createPointsService } from './src/points.mjs'
+import { LoomyApiError } from './src/errors.mjs'
+import plugin from './index.mjs'
+import { SessionManager } from './src/session.mjs'
+
+const modelAuth = { access: 'valid-model-session', expires: Date.now() + 3600000 }
+
+test('host refresh does not expire an unexpired SMS model-only login', async () => {
+  const auth = await plugin().auth.refresh(modelAuth)
+  expect(auth).toBeUndefined()
+})
+
+test('expired model-only session still requires genuine login', async () => {
+  const auth = { access: 'expired', expires: Date.now() - 1000 }
+  const service = createPointsService({ clientFor: () => { throw new Error('must not query') } })
+  expect((await service.usage(auth)).signIn).toBe('expired')
+  await expect(plugin().auth.refresh(auth)).rejects.toMatchObject({ signIn: 'expired' })
+})
+
+test('model-only token is usable during pre-expiry renewal lead', async () => {
+  const auth = { access: 'still-valid', expires: Date.now() + 10000 }
+  const sessions = new SessionManager()
+  expect(await sessions.ensureModelSession(auth)).toBe(auth)
+})
+
+test('model-only sign-in stays valid when web points require a cookie', async () => {
+  let calls = 0
+  const service = createPointsService({ clientFor: () => { calls += 1; throw new Error('no web cookie') } })
+  const result = await service.usage(modelAuth)
+  expect(result.signIn).toBe('kept')
+  expect(result.error).toContain('网页')
+  expect(result.error).not.toContain('重新登录')
+  expect(calls).toBe(0)
+  const checkin = await service.autoCheckin(() => modelAuth)
+  expect(checkin.signIn).toBe('kept')
+  expect(checkin.message).toContain('网页')
+})
+
+test('expired web cookie does not invalidate a valid model session', async () => {
+  const service = createPointsService({ clientFor: () => ({ pointsSummary: async () => { throw new LoomyApiError('请先登录', { status: 401, code: 'UNAUTHENTICATED' }) } }) })
+  const auth = { ...modelAuth, cookie: 'loomy_web_session=expired' }
+  expect((await service.usage(auth)).signIn).toBe('kept')
+  expect((await service.autoCheckin(() => auth)).signIn).toBe('kept')
+  expect((await service.action(() => auth, {}, { id: 'loomy-checkin' })).signIn).toBe('kept')
+})

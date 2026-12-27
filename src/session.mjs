@@ -84,6 +84,7 @@ export class SessionManager {
   async ensureModelSession(auth, { signal, force = false } = {}) {
     if (!auth || (!auth.access && !authCookie(auth))) throw signedOutError('请先登录 Loomy Agent')
     const current = this.adoptLatest(auth)
+    if (!force && !authCookie(current) && current.access && Number(current.expires) > Date.now()) return current
     if (!force && current.access && !this.isNearExpiry(current)) return current
     const renewed = await this.renewModelSession(current, { signal })
     if (current.access) {

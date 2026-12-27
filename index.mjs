@@ -183,7 +183,16 @@ function LoomyDesktopAuthPlugin(input = {}) {
     },
 
     async refresh(account) {
-      const renewed = await sessions.renewModelSession(account)
+      if (!authCookie(account) && account?.access && Number(account.expires) > Date.now()) return
+      let renewed
+      try {
+        renewed = await sessions.renewModelSession(account)
+      } catch (error) {
+        if (account?.access && Number(account.expires) > Date.now() && error?.signIn === 'expired') {
+          throw Object.assign(new Error('网页会话无法续期，现有模型会话仍有效，请更新网页 Cookie'), { signIn: 'kept' })
+        }
+        throw error
+      }
       return {
         access: renewed.access,
         refresh: renewed.refresh,

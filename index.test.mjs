@@ -443,14 +443,15 @@ describe('check-in flows', () => {
     expect(result.message).toContain('立即签到')
   })
 
-  test('auto checkin marks sign-in expired on 401', async () => {
+  test('auto checkin keeps a valid model sign-in on workspace 401', async () => {
     const service = createPointsService({
       clientFor: () => ({
         pointsSummary: async () => { throw new LoomyApiError('请先登录', { status: 401, code: 'UNAUTHENTICATED' }) },
       }),
     })
     const result = await service.autoCheckin(async () => baseAuth())
-    expect(result.signIn).toBe('expired')
+    expect(result.signIn).toBe('kept')
+    expect(result.message).toContain('网页')
   })
 
   test('auto checkin opens the Geetest page when enabled and reports it', async () => {

@@ -55,14 +55,16 @@ export function checkinStatusText(dailyCheckIn, businessDate = beijingDateString
 
 export function buildUsageWindows(summary, { now = Date.now(), actions = false } = {}) {
   const windows = []
-  const statusText = checkinStatusText(summary.dailyCheckIn)
+  const statusText = checkinStatusText(summary.dailyCheckIn, beijingDateString(new Date(now)))
   const resetsAt = summary.dailyCheckIn?.resetsAt || nextBeijingMidnightIso(now)
+  const resetText = new Date(Date.parse(resetsAt) + 8 * 3600_000).toISOString().slice(0, 16).replace('T', ' ')
+  const grant = summary.dailyCheckIn?.amount ?? 2000
   if (summary.daily !== null) {
     windows.push({
       name: '每日积分',
       unit: '积分',
       balance: summary.daily,
-      balanceText: `${summary.daily} 积分${statusText ? `（${statusText}）` : ''}`,
+      balanceText: `剩余 ${summary.daily} 积分；每日签到 ${grant} 积分${statusText ? `（${statusText}）` : ''}；${resetText}（北京时间）重置，需签到领取`,
       aside: true,
       span: 86_400,
       resetsAt,
@@ -73,7 +75,7 @@ export function buildUsageWindows(summary, { now = Date.now(), actions = false }
       name: '永久积分',
       unit: '积分',
       balance: summary.permanent,
-      balanceText: `${summary.permanent} 积分`,
+      balanceText: `${summary.permanent} 积分（永久积分，不按日重置）`,
       aside: true,
     })
   }
@@ -82,7 +84,7 @@ export function buildUsageWindows(summary, { now = Date.now(), actions = false }
       name: '全部总积分',
       unit: '积分',
       balance: summary.total,
-      balanceText: `${summary.total} 积分${statusText ? `（${statusText}）` : ''}`,
+      balanceText: `${summary.total} 积分（每日 + 永久，服务端可用总额）`,
     })
   }
   return actions ? { windows, actions: [CHECKIN_ACTION] } : { windows }
@@ -176,9 +178,24 @@ export function createPointsService({
     return String(auth?.cookie || auth?.refresh || auth?.access || '')
   }
 
+  function modelSessionUsable(auth) {
+    return Boolean(auth?.access && (!Number(auth.expires) || Number(auth.expires) > now()))
+  }
+
+  function webSessionIssue(auth) {
+    return {
+      message: '积分与签到需要有效的网页会话 loomy_web_session；请补充或更新网页 Cookie，模型登录不受影响',
+      signIn: modelSessionUsable(auth) ? 'kept' : 'expired',
+    }
+  }
+
   async function usage(auth, { signal } = {}) {
     if (!auth || (!auth.cookie && !auth.refresh && !auth.access)) {
       return { error: '请先登录 Loomy Agent', windows: [], signIn: 'expired' }
+    }
+    if (!auth.cookie && !auth.refresh) {
+      const issue = webSessionIssue(auth)
+      return { error: issue.message, windows: [], signIn: issue.signIn }
     }
     const key = summaryCacheKey(auth)
     const cached = usageCache.get(key)
@@ -197,7 +214,8 @@ export function createPointsService({
     } catch (error) {
       if (isAuthError(error)) {
         usageCache.delete(key)
-        return { error: 'Loomy 登录态已失效，请重新登录', windows: [], signIn: 'expired' }
+        const issue = webSessionIssue(auth)
+        return { error: issue.message, windows: [], signIn: issue.signIn }
       }
       return { error: `积分查询失败：${clipText(error?.message ?? error, 200)}`, windows: [], signIn: 'kept' }
     }
@@ -273,7 +291,7 @@ export function createPointsService({
   async function autoCheckin(getAuth, _provider, options = {}) {
     const auth = await Promise.resolve().then(() => getAuth()).catch(() => null)
     if (!auth || (!auth.cookie && !auth.refresh)) {
-      return { outcome: 'ineligible', message: '请先登录 Loomy Agent' }
+      return { outcome: 'ineligible', ...webSessionIssue(auth) }
     }
     const client = clientFor(auth)
     const signal = options?.signal
@@ -297,7 +315,7 @@ export function createPointsService({
         return { outcome: 'done', message: result.message }
       }
       if (result.kind === 'auth-expired') {
-        return { outcome: 'failed', message: result.message, signIn: 'expired' }
+        return { outcome: 'failed', ...webSessionIssue(auth) }
       }
       if (result.kind === 'needs-verification') {
         if (String(process.env.LOOMY_DESKTOP_AUTO_OPEN_VERIFY ?? '1') !== '0') {
@@ -319,7 +337,7 @@ export function createPointsService({
       }
       return { outcome: 'failed', message: result.message || '签到失败' }
     } catch (error) {
-      if (isAuthError(error)) return { outcome: 'failed', message: 'Loomy 登录态已失效，请重新登录', signIn: 'expired' }
+      if (isAuthError(error)) return { outcome: 'failed', ...webSessionIssue(auth) }
       return { outcome: 'failed', message: clipText(error?.message ?? error, 240) }
     }
   }
@@ -327,7 +345,7 @@ export function createPointsService({
   async function manualCheckin(getAuth) {
     const auth = await Promise.resolve().then(() => getAuth()).catch(() => null)
     if (!auth || (!auth.cookie && !auth.refresh)) {
-      return { message: '请先登录 Loomy Agent' }
+      return webSessionIssue(auth)
     }
     const client = clientFor(auth)
     const today = beijingDateString(new Date(now()))
@@ -335,7 +353,7 @@ export function createPointsService({
     try {
       summary = await readSummary(auth)
     } catch (error) {
-      if (isAuthError(error)) return { message: 'Loomy 登录态已失效，请重新登录', signIn: 'expired' }
+      if (isAuthError(error)) return webSessionIssue(auth)
       return { message: `读取积分失败：${clipText(error?.message ?? error, 200)}` }
     }
     if (summary.dailyCheckIn?.status === 'claimed' && summary.dailyCheckIn.businessDate === today) {
@@ -351,7 +369,7 @@ export function createPointsService({
     if (result.kind === 'done') {
       return { message: result.message }
     }
-    if (result.kind === 'auth-expired') return { message: result.message, signIn: 'expired' }
+    if (result.kind === 'auth-expired') return webSessionIssue(auth)
     if (result.kind === 'needs-verification') {
       const page = await startGeetestVerification({
         auth, client, challenge: result.challenge, today, expectedAvailable,
