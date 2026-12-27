@@ -9,6 +9,7 @@ import {
 import { EvidenceManager } from './src/evidence.mjs'
 import { startPasteLogin, toAuthSuccess } from './src/login.mjs'
 import { startSmsLogin, normalizePhone } from './src/account-login.mjs'
+import { startWebLogin } from './src/web-login.mjs'
 import { fallbackModels, fetchModelCatalog, withFreeModel } from './src/models.mjs'
 import { createPointsService, CHECKIN_ACTION, _internal as pointsInternal } from './src/points.mjs'
 import { createModelFetch } from './src/proxy.mjs'
@@ -107,6 +108,11 @@ function LoomyDesktopAuthPlugin(input = {}) {
           },
         ],
         authorize: async (inputs) => startSmsLogin({ inputs, fetchImpl: fetch, log }),
+      },
+      {
+        type: 'oauth',
+        label: 'Loomy 网页登录（自动捕捉 Cookie）',
+        authorize: async () => startWebLogin({ workspaceBase: WORKSPACE_BASE, log, evidence }),
       },
       {
         type: 'oauth',

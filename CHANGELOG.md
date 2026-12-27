@@ -2,7 +2,13 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/)。
 
-## 未发布 — 自动签到改为社区插件同款网页签到
+## 未发布 — 网页登录自动捕捉 Cookie
+
+- 新增登录方式 **「Loomy 网页登录（自动捕捉 Cookie）」**：在系统默认浏览器完成 Loomy 网页登录（手机短信/微信 + 极验滑块），插件临时接管 `HKCU\Software\Classes\loomy-desktop\shell\open\command` 为本地回调转发器，自动捕获浏览器跳转的 `loomy-desktop://auth/callback`，校验 state/request_id 后走 `/api/auth/desktop/token` 换到 `Set-Cookie: loomy_web_session`，再 `buildAuthFromCookie` 完成登录；正常完成/取消/超时/进程退出恢复原协议处理器并清理临时文件。无需 CDP/自动化浏览器，也不依赖读取浏览器 Cookie 库。
+- 实测服务端 `POST /api/auth/desktop/requests` 对 `http://127.0.0.1:<port>/auth/callback`、`http://localhost:...` 均返回 400 `INVALID_CLIENT`（客户端或回调地址未登记），只接受 `loomy-desktop://auth/callback`，因此采用协议处理器转发回调。
+- 登录方式现有 4 个：短信验证码 / 网页登录（自动捕捉）/ 令牌粘贴 / Cookie 粘贴；测试 273 pass / 0 fail / 2029 expect / 18 files。
+
+## 未发布（前一条） — 自动签到改为社区插件同款网页签到
 
 - 自动签到（`auth.checkin`）照抄社区插件 `@magpie-community/opencode-loomy-auth` 的 `checkin`：用 `loomy_web_session` Cookie 直接 `POST /api/workspace/points/daily-check-in {businessDate: 北京时间当天}`，`redirect:'manual'`，20s 超时；严格校验 `success===true`、`status==='claimed'`、`businessDate===当天` 后才返回 `done`（`until` 取 `resetsAt`），不返回 `credit`。
 - 自动签到不再先读积分摘要、不再附 Bearer/设备证据、不再走 Geetest/设备证据同意分支，也不会返回 `captcha`；需要网页会话 Cookie，没有则明确失败并提示用 Cookie 粘贴方式补登录。

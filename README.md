@@ -13,6 +13,7 @@ magpie plugin add git+ssh://git@github.com/providers-aaaa/magpie-loomy-desktop-f
 ## 登录
 
 - **短信验证码（推荐）**：手机号 → 6 位验证码；模型、积分查询和手动签到共用账号令牌。
+- **网页登录（自动捕捉 Cookie）**：打开系统默认浏览器完成 Loomy 网页登录（短信/微信 + 滑块），插件自动捕获回调并换取 `loomy_web_session`，自动签到可用。
 - **登录令牌**：网页授权后粘贴桌面端回调链接。
 - **网页 Cookie**：粘贴 `loomy_web_session` 值或 Cookie 头。
 
