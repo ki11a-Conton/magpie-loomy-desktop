@@ -82,9 +82,9 @@
 - 原空闲计时只看请求开始时间，默认 5 分钟后即使还有活跃请求也会退出。现在按响应 `finish` / `close` 一次性结算活跃计数，只有零活跃请求才允许空闲退出，空闲时间从最后一次结算开始。
 - 本地门控复现：约 900KB 中文请求，上游先返回头但暂不发正文，旧实现 2 秒内拿不到响应头；修复后立即返回，释放正文门控后流完整结束。缩短空闲阈值、延迟结束活跃流，旧实现 ECONNRESET，修复后完整结束。
 - 实际验证采用托管 Bun 1.5.0 → Node 24.14.0 / undici 7.21.0 → Loomy。DeepSeek 输入 3212 / 300212 / 900212 字节，输出预算 32、推理 none，均 HTTP 200；首个完整 SSE 块约 814 / 2205 / 4052ms。默认推理、输出预算 393216 的 300190 字节输入，首推理增量约 2224ms、完成约 3065ms。
-- 这些测试没有复现用户原始请求的无限等待，故仅确认并修复传输缺陷。无完成标记 EOF、背压取消残留、JSON 错标的无限流属于另行发现的缺口，本次未改写；不能据此断言它们已发生于用户请求。
+- 这些测试没有复现用户原始请求的无限等待，故仅确认并修复传输缺陷。规范化后收到 `[DONE]` 立即取消上游；`finish_reason` 仅作为 EOF 完成依据，保留其后的 usage；缺少完成标记的 EOF 与错误帧让流报错。背压等待在 drain / close / error 均结束；JSON 错标无限流仍未验证。
 
-插件实现：
+### 4.3 插件实现
 
 - 请求头：上述头逐个对齐；`ChatId` 由 magpie 会话 ID（`x-magpie-loomy-session` 等）与账号哈希成 UUID，`MsgId`/`TurnId`/`X-Loomy-Request-Id` 每次逻辑请求生成（重试复用）。
 - 请求体：白名单保留 `model, messages, stream, max_completion_tokens, max_tokens, temperature, top_p, stop, tools, tool_choice, reasoning_effort, response_format, seed, presence_penalty, frequency_penalty, parallel_tool_calls, user, stream_options, store, loomy_auto`。
@@ -103,7 +103,8 @@
 ## 5. 积分与签到
 
 - `GET /api/workspace/auth/points-summary` → `{permanent, daily, dailyCheckIn:{status, amount, businessDate, resetsAt}, available?}`；缺失 `available` 时用 `permanent + daily`。界面显示三个窗口：每日积分 / 永久积分 / 全部总积分。
-- 兜底：`GET https://loomyad.xunfei.cn/api/v2/points/records?...` → `balance`（永久）/ `dailyBalance`（每日）。
+- 额度只从官方 `points-summary` 读取，不再用消费账本回退反推余额；缺少网页 Cookie 时可能无法显示额度。缺失字段保持未知，临时失败保留登录态；总余额参与路由，每日和永久分项仅展示。
+- 账号卡片最多四个动作：导出账号排第一，其后签到、奖励任务、可选身份轮换。导出使用共享模块，只有用户点击动作才读取账号库，模型请求路径不读写账号库；会话续期只在进程内采用新令牌，持久化由宿主 refresh 钩子承担。
 - `POST /api/workspace/points/daily-check-in` body `{businessDate: 北京日期}`；已签时幂等返回 `{dailyCheckIn:{status:"claimed", amount, businessDate, resetsAt}}`。
 - 需要安全验证时返回 `FREE_REWARD_VERIFICATION_REQUIRED`，带 `captcha` 材料（极验 Geetest v4，`initGeetest4({product:'bind'})`）；验证结果提交
   `POST /api/workspace/points/reward-verification/verify` 后用 `X-Loomy-Reward-Verification: <verificationId>` 重放签到。

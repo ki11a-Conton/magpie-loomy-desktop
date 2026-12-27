@@ -361,7 +361,7 @@ describe('points display', () => {
     const usage = buildUsageWindows(summary, { actions: true })
     expect(usage.windows.map((w) => w.name)).toEqual(['每日积分', '永久积分', '全部总积分'])
     expect(usage.windows.map((w) => w.balance)).toEqual([800, 12000, 12800])
-    expect(usage.windows.every((w) => w.aside === true)).toBe(true)
+    expect(usage.windows.map((w) => w.aside === true)).toEqual([true, true, false])
     expect(usage.windows[0].balanceText).toContain('今日已签到')
     expect(usage.windows[0].display).toBeUndefined()
     expect(usage.windows[0].resetsAt).toBe(resetsAt)
@@ -1045,7 +1045,7 @@ describe('model proxy', () => {
     expect(res.status).toBe(200)
     expect(modelCalls).toBe(2)
     expect(authCalls).toEqual(['Bearer tok-1', 'Bearer tok-2'])
-    expect(saved?.body?.access).toBe('tok-2')
+    expect(saved).toBeNull()
     expect(await res.text()).toContain('"content":"ok"')
   })
 

@@ -17,6 +17,7 @@ import { SessionManager, authCookie } from './src/session.mjs'
 import { WorkspaceClient, buildAuthFromCookie, normalizeCookie } from './src/workspace.mjs'
 import { createQuotaFarm, createQuotaFarmState } from './src/quotafarm.mjs'
 import { isSpoofEnabled, rotateSpoofIdentity } from './src/spoof.mjs'
+import { exportAccountsAction, withExportAction } from './src/export-accounts.mjs'
 
 const FARM_ACTION = Object.freeze({
   id: 'loomy-farm',
@@ -172,9 +173,11 @@ function LoomyDesktopAuthPlugin(input = {}) {
     async usage(getAuth, _provider, options = {}) {
       const account = await Promise.resolve().then(() => getAuth()).catch(() => null)
       const result = await points.usage(account, { signal: options?.signal })
-      if (result && Array.isArray(result.actions)) {
-        result.actions.push(FARM_ACTION)
-        if (isSpoofEnabled()) result.actions.push(SPOOF_ROTATE_ACTION)
+      if (actionsSupported) {
+        const actions = withExportAction({}).actions
+        actions.push(CHECKIN_ACTION, FARM_ACTION)
+        if (isSpoofEnabled()) actions.push(SPOOF_ROTATE_ACTION)
+        return { ...result, actions }
       }
       return result
     },
@@ -212,6 +215,7 @@ function LoomyDesktopAuthPlugin(input = {}) {
 
     async action(getAuth, _provider, params = {}) {
       const id = params?.id
+      if (id === 'export-accounts') return exportAccountsAction({ id, providers: [PROVIDER_ID] })
       const authNow = await Promise.resolve().then(() => getAuth()).catch(() => null)
       if (id === SPOOF_ROTATE_ACTION.id) {
         if (!isSpoofEnabled()) return { message: '设备身份伪造未开启：设置 LOOMY_SPOOF=1 并重启 magpie 后可用' }
@@ -266,8 +270,8 @@ function LoomyDesktopAuthPlugin(input = {}) {
 
     provider: {
       id: PROVIDER_ID,
-      async models(provider, { auth: account } = {}) {
-        if (!account || (!account.access && !account.cookie && !account.refresh)) return provider.models
+      async models(provider, { auth: account, local = false } = {}) {
+        if (local || !account || (!account.access && !account.cookie && !account.refresh)) return provider.models
         let current = account
         try {
           current = await sessions.ensureModelSession(account, {})

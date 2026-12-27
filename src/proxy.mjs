@@ -224,25 +224,65 @@ export function streamWithPoints(response) {
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
   const encoder = new TextEncoder()
+  const payloadOf = (block) => block.split(/\r?\n/).filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trimStart()).join('\n').trim()
   const rewrite = (block) => {
-    const trimmed = block.trim()
-    if (!trimmed.startsWith('data:')) return null
-    const payload = trimmed.slice(5).trim()
+    const payload = payloadOf(block)
     if (payload === '' || payload === '[DONE]') return null
     const value = safeJsonParse(payload)
     if (!isPlainObject(value)) return null
     if (!applyPointsCredit(value.usage)) return null
-    return `data: ${JSON.stringify(value)}`
+    const metadata = block.split(/\r?\n/).filter((line) => !line.startsWith('data:')).join('\n')
+    return `${metadata ? `${metadata}\n` : ''}data: ${JSON.stringify(value)}`
   }
+  const errorOf = (block) => {
+    const payload = payloadOf(block)
+    if (payload === '') return null
+    const value = safeJsonParse(payload)
+    if (!isPlainObject(value)) return null
+    const error = value.error
+    const flagged = (isPlainObject(error) && Object.keys(error).length > 0)
+      || (typeof error === 'string' && error.trim() !== '')
+      || value.type === 'error'
+    if (!flagged) return null
+    const message = (isPlainObject(error) && typeof error.message === 'string' && error.message)
+      || (typeof error === 'string' && error)
+      || (typeof value.message === 'string' && value.message)
+      || ''
+    const code = isPlainObject(error) && error.code !== undefined ? String(error.code) : ''
+    return Object.assign(
+      new Error(`Loomy 流式上游报错：${clipText(message, 200) || '无错误说明'}${code ? `（code=${code}）` : ''}`),
+      { code: 'loomy_stream_error' },
+    )
+  }
+  const terminalOf = (block) => {
+    const payload = payloadOf(block)
+    if (payload === '[DONE]') return true
+    if (payload === '') return false
+    const value = safeJsonParse(payload)
+    if (!isPlainObject(value) || !Array.isArray(value.choices)) return false
+    return value.choices.some((choice) => isPlainObject(choice) && choice.finish_reason != null)
+  }
+  let closed = false
   const stream = new ReadableStream({
     async start(controller) {
       let buffer = ''
+      let completed = false
+      let sawFinish = false
+      const endWith = (error) => {
+        if (closed) return
+        closed = true
+        try { if (error) controller.error(error); else controller.close() } catch { }
+      }
       const flushBlock = (block, separator) => {
+        const error = errorOf(block)
+        if (error) throw error
         const rewritten = rewrite(block)
-        controller.enqueue(encoder.encode((rewritten ?? block) + separator))
+        if (!closed) controller.enqueue(encoder.encode((rewritten ?? block) + separator))
+        if (payloadOf(block) === '[DONE]') completed = true
+        else if (terminalOf(block)) sawFinish = true
       }
       try {
-        for (;;) {
+        while (!completed) {
           const { value, done } = await reader.read()
           if (done) break
           buffer += decoder.decode(value, { stream: true })
@@ -257,18 +297,30 @@ export function streamWithPoints(response) {
             const separator = buffer.slice(index, index + length)
             flushBlock(block, separator)
             buffer = buffer.slice(index + length)
+            if (completed) break
           }
         }
-        buffer += decoder.decode()
-        if (buffer) flushBlock(buffer, '')
-        controller.close()
+        if (!completed) {
+          buffer += decoder.decode()
+          if (buffer.trim() !== '') flushBlock(buffer, '')
+        }
+        if (!completed && !sawFinish) {
+          throw Object.assign(
+            new Error('Loomy 流在完成标记前中断：上游提前 EOF，回答可能不完整'),
+            { code: 'loomy_stream_truncated' },
+          )
+        }
+        endWith(null)
+        try { await reader.cancel() } catch { }
       } catch (error) {
-        try { controller.error(error) } catch { }
+        endWith(error)
+        try { await reader.cancel(error) } catch { }
       } finally {
         try { reader.releaseLock() } catch { }
       }
     },
     cancel(reason) {
+      closed = true
       try { reader.cancel(reason) } catch { }
     },
   })
@@ -339,6 +391,15 @@ function errorFromEnvelopeText(status, text) {
   }
   if (UPSTREAM_FAULT_TEXT.test(text)) return { response: upstreamFaultResponse(status, clipText(text, 240)) }
   return { response: providerErrorResponse(502, `Loomy 返回了无法识别的内容（HTTP ${status}）：${clipText(text, 200) || '空'}`) }
+}
+
+function originalFailure(response, text) {
+  const headers = new Headers(response.headers)
+  headers.delete('content-length')
+  headers.delete('content-encoding')
+  if (response.status === 401) headers.set('x-magpie-sign-in', 'expired')
+  if (response.status === 402) headers.set('x-magpie-sign-in', 'kept')
+  return new Response(text, { status: response.status, statusText: response.statusText, headers })
 }
 
 
@@ -603,11 +664,11 @@ export function createModelFetch({
         const delay = retryAfter !== null && retryAfter > 0
           ? Math.min(retryAfter, 30_000)
           : Math.min(300 * 2 ** overloadRetries + Math.floor(Math.random() * 200), 4000)
-        try { await response.body?.cancel?.() } catch { }
         overloadRetries += 1
         if (overloadRetries > maxOverloadRetries) {
-          return { response: markLocal(upstreamFaultResponse(response.status, `上游过载，已重试 ${overloadRetries - 1} 次`)) }
+          return { response }
         }
+        try { await response.body?.cancel?.() } catch { }
         limiter.pause(delay)
         waitedMs += delay
         log?.(`[loomy-desktop] ${label} 上游 HTTP ${response.status}，${delay}ms 后重试（${overloadRetries}/${maxOverloadRetries}）`)
@@ -786,8 +847,7 @@ export function createModelFetch({
         const fb = await freeAnswer({ auth, body: cleaned.body, stream, failHard: false, fallback: true, signal })
         if (fb) return fb
       }
-      const mapped = errorFromEnvelopeText(response.status, text)
-      return mapped.signInExpired ? signInExpiredResponse() : mapped.response
+      return originalFailure(response, text)
     }
     const contentType = String(response.headers.get('content-type') ?? '').toLowerCase()
     if (contentType.includes('text/event-stream')) {
@@ -818,8 +878,7 @@ export function createModelFetch({
     if (!response.ok) {
       const sizeMapped = mapSizeRefusal(response.status, text, requestBytes)
       if (sizeMapped) return sizeMapped
-      const mapped = errorFromEnvelopeText(response.status, text)
-      return mapped.signInExpired ? signInExpiredResponse() : mapped.response
+      return originalFailure(response, text)
     }
     const payload = safeJsonParse(text)
     const envelope = parseLegacyEnvelope(payload)
@@ -960,8 +1019,7 @@ export function createModelFetch({
       const raw = await response.text().catch(() => '')
       if (response.status === 401 || authDeadFromEnvelopeText(raw)) return signInExpiredResponse()
       if (!response.ok) {
-        const mapped = errorFromEnvelopeText(response.status, raw)
-        return mapped.signInExpired ? signInExpiredResponse() : mapped.response
+        return originalFailure(response, raw)
       }
       const task = safeJsonParse(raw)
       if (isPlainObject(task) && typeof task.id === 'string' && VIDEO_ID.test(task.id)) return Response.json(asOpenAIVideo(task))
@@ -1001,8 +1059,7 @@ export function createModelFetch({
     const text = await response.text().catch(() => '')
     if (response.status === 401 || authDeadFromEnvelopeText(text)) return signInExpiredResponse()
     if (!response.ok) {
-      const mapped = errorFromEnvelopeText(response.status, text)
-      return mapped.signInExpired ? signInExpiredResponse() : mapped.response
+      return originalFailure(response, text)
     }
     const task = safeJsonParse(text)
     if (isPlainObject(task) && task.code !== undefined && parseLegacyEnvelope(task).ok === false) {

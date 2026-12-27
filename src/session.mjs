@@ -1,6 +1,5 @@
 import { MODEL_BASE, PROVIDER_ID, WORKSPACE_BASE } from './constants.mjs'
 import { LoomyApiError } from './errors.mjs'
-import { clipText } from './util.mjs'
 import { WorkspaceClient, normalizeCookie, pickDeviceId } from './workspace.mjs'
 
 export function signedOutError(message = 'Loomy 登录态已失效，请重新登录') {
@@ -82,19 +81,6 @@ export class SessionManager {
     return task
   }
 
-  async save(auth) {
-    if (!this.client || typeof this.client.auth?.set !== 'function') return false
-    try {
-      const body = { ...auth }
-      delete body.type
-      await this.client.auth.set({ path: { id: this.providerId }, body: { type: 'oauth', ...body } })
-      return true
-    } catch (error) {
-      this.log(`[loomy-desktop] 写回账号信息失败：${clipText(error?.message ?? error, 160)}`)
-      return false
-    }
-  }
-
   async ensureModelSession(auth, { signal, force = false } = {}) {
     if (!auth || (!auth.access && !authCookie(auth))) throw signedOutError('请先登录 Loomy Agent')
     const current = this.adoptLatest(auth)
@@ -104,7 +90,6 @@ export class SessionManager {
       this.latestByAccess.set(current.access, renewed)
       while (this.latestByAccess.size > 16) this.latestByAccess.delete(this.latestByAccess.keys().next().value)
     }
-    await this.save(renewed)
     return renewed
   }
 }

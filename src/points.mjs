@@ -1,12 +1,8 @@
 import {
-  AUTH_ERROR_CODE,
-  MODEL_BASE,
-  OK_CODE,
   REWARD_VERIFICATION_INVALID,
   REWARD_VERIFICATION_REQUIRED,
 } from './constants.mjs'
 import { LoomyApiError, rewardChallengeFrom } from './errors.mjs'
-import { nodeFetchHeaders } from './desktop-headers.mjs'
 import { GeetestServer } from './geetest-server.mjs'
 import { openInDefaultBrowser } from './local-server.mjs'
 import { beijingDateString, clipText, isPlainObject, nextBeijingMidnightIso } from './util.mjs'
@@ -19,6 +15,7 @@ export const CHECKIN_ACTION = Object.freeze({
 })
 
 function numberOrNull(value) {
+  if (value === null || value === undefined || typeof value === 'boolean' || (typeof value === 'string' && !value.trim())) return null
   const n = Number(value)
   return Number.isFinite(n) && n >= 0 ? n : null
 }
@@ -86,7 +83,6 @@ export function buildUsageWindows(summary, { now = Date.now(), actions = false }
       unit: '积分',
       balance: summary.total,
       balanceText: `${summary.total} 积分${statusText ? `（${statusText}）` : ''}`,
-      aside: true,
     })
   }
   return actions ? { windows, actions: [CHECKIN_ACTION] } : { windows }
@@ -158,52 +154,8 @@ export async function submitDailyCheckIn({ client, businessDate, verificationId,
   }
 }
 
-export async function fetchGatewayBalances({ auth, fetchImpl = fetch, signal } = {}) {
-  const token = typeof auth?.access === 'string' ? auth.access.trim() : ''
-  if (!token) return null
-  let origin
-  try {
-    origin = new URL(String(auth?.modelBaseUrl || MODEL_BASE)).origin
-  } catch {
-    return null
-  }
-  const url = `${origin}/api/v2/points/records?pageNo=1&pageSize=1&direction=debit&granularity=chat`
-  const signals = []
-  if (signal) signals.push(signal)
-  signals.push(AbortSignal.timeout(20_000))
-  const response = await fetchImpl(url, {
-    method: 'GET',
-    headers: { ...nodeFetchHeaders({ Accept: 'application/json', token, Authorization: `Bearer ${token}` }) },
-    redirect: 'error',
-    signal: signals.length === 1 ? signals[0] : AbortSignal.any(signals),
-  })
-  const text = await response.text().catch(() => '')
-  let payload
-  try { payload = JSON.parse(text) } catch { payload = undefined }
-  if (!isPlainObject(payload)) return null
-  const code = typeof payload.code === 'string' ? payload.code : ''
-  if (code !== '' && code !== OK_CODE) {
-    if (code === AUTH_ERROR_CODE) {
-      throw new LoomyApiError(payload.desc || payload.message || 'Loomy 登录态已失效', { status: 401, code, payload })
-    }
-    return null
-  }
-  const data = isPlainObject(payload.data?.data) ? payload.data.data : (isPlainObject(payload.data) ? payload.data : {})
-  const permanent = numberOrNull(data.balance)
-  const daily = numberOrNull(data.dailyBalance)
-  if (permanent === null && daily === null) return null
-  return {
-    permanent,
-    daily,
-    total: permanent !== null && daily !== null ? permanent + daily : (permanent ?? daily),
-    dailyCheckIn: null,
-    source: 'gateway',
-  }
-}
-
 export function createPointsService({
   clientFor,
-  fetchImpl = fetch,
   evidence = null,
   log = () => {},
   actionsSupported = false,
@@ -216,19 +168,8 @@ export function createPointsService({
 
   async function readSummary(auth, { signal } = {}) {
     const client = clientFor(auth)
-    try {
-      const data = await client.pointsSummary(signal ? { signal } : {})
-      return normalizeSummary(data)
-    } catch (error) {
-      try {
-        const fallback = await fetchGatewayBalances({ auth, fetchImpl, signal })
-        if (fallback) {
-          log(`[loomy-desktop] points-summary 不可用（${clipText(error?.message ?? error, 120)}），已回退网关余额`)
-          return fallback
-        }
-      } catch { }
-      throw error
-    }
+    const data = await client.pointsSummary(signal ? { signal } : {})
+    return normalizeSummary(data)
   }
 
   function summaryCacheKey(auth) {
@@ -247,7 +188,6 @@ export function createPointsService({
     try {
       const summary = await readSummary(auth, { signal })
       const value = {
-        ...(auth.phone || auth.nickname ? { user: auth.phone || auth.nickname } : {}),
         ...(summary.total !== null ? { balance: summary.total } : {}),
         ...buildUsageWindows(summary, { now: now(), actions: actionsSupported }),
       }
@@ -259,7 +199,7 @@ export function createPointsService({
         usageCache.delete(key)
         return { error: 'Loomy 登录态已失效，请重新登录', windows: [], signIn: 'expired' }
       }
-      return { error: `积分查询失败：${clipText(error?.message ?? error, 200)}`, windows: [] }
+      return { error: `积分查询失败：${clipText(error?.message ?? error, 200)}`, windows: [], signIn: 'kept' }
     }
   }
 

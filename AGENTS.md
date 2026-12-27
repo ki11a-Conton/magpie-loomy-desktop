@@ -13,7 +13,7 @@
 ## 验证命令
 
 ```powershell
-npx --yes bun test                                   # 234 pass / 0 fail / 1873 expect / 11 files
+npx --yes bun test                                   # 255 pass / 0 fail / 13 files
 $env:MAGPIE_ACORN='<acorn 所在目录>'   # 本机可从任一含 acorn 的 node_modules 取
 node '<magpie-plugin-dev 目录>/check.mjs' .   # 19 项通过 / 0 失败
 node "$env:USERPROFILE\.dsh\skills\magpie-plugin-creator\scripts\check-plugin.mjs" . --load
@@ -22,10 +22,10 @@ node "$env:USERPROFILE\.dsh\skills\magpie-plugin-creator\scripts\check-privacy.m
 
 注：`check.mjs` 的 GLOBALS 表未包含 `Intl`，`quotafarm.mjs` / `util.mjs` 的 `Intl.DateTimeFormat` 会被报 `UNDEFINED`，属检查器误报（标准全局对象，不影响运行）；不要为此改写业务代码。
 
-## 本机现状（2026-12-25）
+## 本机现状（2026-12-27）
 
-- **deepseek 429 修复（0.7.1）**：插件对无 Retry-After 的上游 429 不再内部重试/长等，立即返回给调用方；限流器按「账号+模型」隔离；详见 `docs/PROTOCOL.md` §7。
 - **deepseek 429 二次修复（0.7.2）**：上游 deepseek 阵发 429（无 Retry-After）改为插件内有界短重试（≤8 次、总预算 20s）且不惩罚限流器（避免并发降到 1/30s 冷却排队）；预算耗尽返回原 429 原文；详见 `docs/PROTOCOL.md` §7。
+- **0.7.3 规范化**：本地目录不联网；请求续期不写账号库；额度不从消费账本反推；卡片导出排第一；SSE `[DONE]` 即停，usage 不丢，异常 EOF 报错，背压取消结束等待。
 
 - 上游已下线免费 purpose（`assistant.completion` / `assistant.asr-correct` / `pet.comment` 均 400）；`loomy-free` / `loomy-free-qwen` 默认返回 400 `loomy_free_purpose_retired`，只有 `LOOMY_DESKTOP_FREE_LEGACY_FALLBACK=1` 才回退 legacy 免费补全（spark、0 分、约 15 tokens/段）。
 - 登录：免滑块短信（account.xfinfr.com HMAC-SHA1）/ 令牌粘贴 / Cookie 粘贴；浏览器登录（自动捕捉）已移除。

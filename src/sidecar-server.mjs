@@ -1,5 +1,7 @@
 import http from 'node:http'
 import crypto from 'node:crypto'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 const token = crypto.randomBytes(24).toString('hex')
 const idleMs = Number(process.argv[2] || 300000)
@@ -44,6 +46,21 @@ function tokenOk(value) {
   const a = Buffer.from(String(value || ''))
   const b = Buffer.from(token)
   return a.length === b.length && crypto.timingSafeEqual(a, b)
+}
+
+function waitDrain(res) {
+  if (res.destroyed) return Promise.resolve()
+  return new Promise((resolve) => {
+    const settle = () => {
+      res.off('drain', settle)
+      res.off('close', settle)
+      res.off('error', settle)
+      resolve()
+    }
+    res.on('drain', settle)
+    res.on('close', settle)
+    res.on('error', settle)
+  })
 }
 
 const server = http.createServer(async (req, res) => {
@@ -91,6 +108,7 @@ const server = http.createServer(async (req, res) => {
     const onGone = () => { if (!res.writableFinished) { clientGone = true; controller.abort() } }
     req.once('aborted', onGone)
     res.once('close', onGone)
+    res.once('error', onGone)
     requests += 1
     let upstream
     try {
@@ -119,8 +137,12 @@ const server = http.createServer(async (req, res) => {
     try {
       for await (const chunk of upstream.body) {
         if (clientGone || res.destroyed) break
-        if (!res.write(chunk)) await new Promise((resolve) => res.once('drain', resolve))
+        if (!res.write(chunk)) {
+          await waitDrain(res)
+          if (clientGone || res.destroyed) break
+        }
       }
+      if (clientGone || res.destroyed) return
       res.end()
     } catch (error) {
       if (!clientGone) { try { res.destroy(error instanceof Error ? error : undefined) } catch {} }
@@ -135,26 +157,33 @@ server.on('error', (error) => {
   process.stderr.write(`sidecar server error: ${error?.message || error}\n`)
   process.exit(1)
 })
-server.listen(0, '127.0.0.1', () => {
-  const { port } = server.address()
-  process.stdout.write(JSON.stringify({
-    ready: true, port, token, pid: process.pid, runtime: 'node',
-    versions: { node: process.version, openssl: process.versions.openssl, undici: process.versions.undici },
-  }) + '\n')
-})
 
 function shutdown() {
   try { server.close() } catch {}
   try { process.exit(0) } catch {}
 }
-process.stdin.resume()
-process.stdin.on('end', shutdown)
-process.stdin.on('close', shutdown)
-process.stdin.on('error', shutdown)
-process.on('SIGTERM', shutdown)
-process.on('SIGINT', shutdown)
-const idleTimer = setInterval(() => {
-  if (activeRequests === 0 && Date.now() - lastActivity > idleMs) shutdown()
-}, Math.max(1000, Math.min(30000, idleMs / 2)))
-idleTimer.unref()
-process.on('exit', () => { process.stderr.write(`sidecar exiting; requests=${requests}\n`) })
+
+function start() {
+  server.listen(0, '127.0.0.1', () => {
+    const { port } = server.address()
+    process.stdout.write(JSON.stringify({
+      ready: true, port, token, pid: process.pid, runtime: 'node',
+      versions: { node: process.version, openssl: process.versions.openssl, undici: process.versions.undici },
+    }) + '\n')
+  })
+  process.stdin.resume()
+  process.stdin.on('end', shutdown)
+  process.stdin.on('close', shutdown)
+  process.stdin.on('error', shutdown)
+  process.on('SIGTERM', shutdown)
+  process.on('SIGINT', shutdown)
+  const idleTimer = setInterval(() => {
+    if (activeRequests === 0 && Date.now() - lastActivity > idleMs) shutdown()
+  }, Math.max(1000, Math.min(30000, idleMs / 2)))
+  idleTimer.unref()
+  process.on('exit', () => { process.stderr.write(`sidecar exiting; requests=${requests}\n`) })
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) start()
+
+export const _sidecar = { waitDrain }
