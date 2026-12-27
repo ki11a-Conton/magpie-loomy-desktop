@@ -9,6 +9,7 @@ const STRIP_RESPONSE_HEADERS = new Set([
 ])
 let lastActivity = Date.now()
 let requests = 0
+let activeRequests = 0
 
 function sendBridgeError(res, error) {
   if (res.headersSent) { try { res.destroy() } catch {} ; return }
@@ -47,6 +48,16 @@ function tokenOk(value) {
 
 const server = http.createServer(async (req, res) => {
   lastActivity = Date.now()
+  activeRequests += 1
+  let settled = false
+  const settle = () => {
+    if (settled) return
+    settled = true
+    activeRequests -= 1
+    lastActivity = Date.now()
+  }
+  res.once('finish', settle)
+  res.once('close', settle)
   try {
     if (req.method !== 'POST' || req.url !== '/fetch') {
       res.writeHead(404, { 'content-type': 'application/json' }); res.end('{"error":"not found"}'); return
@@ -103,6 +114,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (upstream.statusText) res.writeHead(upstream.status, upstream.statusText, outHeaders)
     else res.writeHead(upstream.status, outHeaders)
+    res.flushHeaders()
     if (method === 'HEAD' || upstream.body === null || [204, 304].includes(upstream.status)) { res.end(); return }
     try {
       for await (const chunk of upstream.body) {
@@ -142,7 +154,7 @@ process.stdin.on('error', shutdown)
 process.on('SIGTERM', shutdown)
 process.on('SIGINT', shutdown)
 const idleTimer = setInterval(() => {
-  if (Date.now() - lastActivity > idleMs) shutdown()
+  if (activeRequests === 0 && Date.now() - lastActivity > idleMs) shutdown()
 }, Math.max(1000, Math.min(30000, idleMs / 2)))
 idleTimer.unref()
 process.on('exit', () => { process.stderr.write(`sidecar exiting; requests=${requests}\n`) })

@@ -3,6 +3,68 @@ import http from 'node:http'
 import { createNodeSidecarFetch, findNodeRuntime } from './src/sidecar-client.mjs'
 
 describe('node sidecar transport', () => {
+  test('does not expire the sidecar while an upstream request is active', async () => {
+    const info = findNodeRuntime({})
+    if (!info?.exactDesktopRange) return
+    const server = http.createServer((req, res) => {
+      req.resume()
+      req.on('end', () => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.write('data: first\n\n')
+        const timer = setTimeout(() => res.end('data: last\n\ndata: [DONE]\n\n'), 1600)
+        res.once('close', () => clearTimeout(timer))
+      })
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const sidecar = createNodeSidecarFetch({ nodeInfo: info, idleMs: 100, log: () => {} })
+    try {
+      const res = await sidecar.fetch(`http://127.0.0.1:${server.address().port}/chat`, { method: 'POST', body: '{}' })
+      expect(await res.text()).toBe('data: first\n\ndata: last\n\ndata: [DONE]\n\n')
+    } finally {
+      await sidecar.close()
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
+  test('forwards upstream headers before the first token of a large request', async () => {
+    const info = findNodeRuntime({})
+    if (!info?.exactDesktopRange) return
+    let releaseBody
+    let receivedBody = ''
+    const server = http.createServer((req, res) => {
+      req.setEncoding('utf8')
+      req.on('data', (chunk) => { receivedBody += chunk })
+      req.on('end', () => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.flushHeaders()
+        releaseBody = () => res.end('data: first\n\ndata: [DONE]\n\n')
+      })
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const sidecar = createNodeSidecarFetch({ nodeInfo: info, log: () => {} })
+    const controller = new AbortController()
+    const body = JSON.stringify({ messages: [{ role: 'user', content: '上下文'.repeat(100000) }] })
+    let timer
+    try {
+      const result = await Promise.race([
+        sidecar.fetch(`http://127.0.0.1:${server.address().port}/chat`, { method: 'POST', body, signal: controller.signal }),
+        new Promise((resolve) => { timer = setTimeout(() => resolve('headers blocked'), 2000) }),
+      ])
+      expect(result).not.toBe('headers blocked')
+      expect(receivedBody).toBe(body)
+      releaseBody()
+      expect(await result.text()).toContain('data: first')
+    } finally {
+      clearTimeout(timer)
+      releaseBody?.()
+      controller.abort()
+      await sidecar.close()
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
   test('respects LOOMY_DESKTOP_NODE=0 and falls back to Bun fetch when unavailable', async () => {
     const disabled = findNodeRuntime({ env: { LOOMY_DESKTOP_NODE: '0' } })
     expect(disabled.disabled).toBe(true)
