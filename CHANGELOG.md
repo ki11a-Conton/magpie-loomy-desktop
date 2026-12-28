@@ -2,6 +2,14 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/)。
 
+## 0.7.6 — 2026-12-29（签到极验 V4 自动求解）
+
+- 签到遇到 409 `FREE_REWARD_VERIFICATION_REQUIRED` 时不再必须人工拖滑块：新增 `src/geetest-solver.mjs` + `scripts/geetest_v4_solve.py`，用 vendored PyPasser（`vendor/pypasser`，MIT）纯 HTTP 求解极验 Geetest V4（`/load` → 滑块 CV → PoW + RSA/AES 签名 → `/verify` → `seccode`），取 `lot_number / captcha_output / pass_token / gen_time` 后走 `POST points/reward-verification/verify`，再带 `X-Loomy-Reward-Verification` 重放 `points/daily-check-in`。
+- 接线：`createPointsService({ solver })`（`index.mjs` 注入 `createGeetestSolver({ log })`）。自动签到（`auth.checkin`）收到 409 后先尝试自动求解，成功即返回 `{outcome:'done', message:'…（已自动通过极验滑块验证）'}` 且不弹窗/不建验证会话；求解失败才回退为原 `outcome:'captcha'` 提示。手动「立即签到」同样先自动求解，成功直接 `credit` 报领取，失败才打开人工验证页。
+- 求解器自动尝试 `python` / `python3` / `py -3` 并记住可用解释器；超时 90s，进程无窗口（`windowsHide`）；缺少 Python 或依赖（`httpx`、`cryptography`、`numpy`、`pillow`）时自动降级到原人工验证页，不影响签到本身。
+- 2026-12-29 真机验证（账号 #y3pb46，北京时间新一天未签到）：`POST daily-check-in` → 409（`captchaId=e413ccd653dcac337756536bc4d32413`、`verificationId=318a7f05…`）→ PyPasser 求解 1.36–2.09s → `reward-verification/verify` 200 `{verified:true}` → 带验证头重放签到 200 `{status:'claimed', amount:2000, businessDate:'2026-12-29'}`。JS 桥接实测 1.96s 返回四件套。
+- 测试 282 pass / 0 fail / 2062 expect / 19 files（新增 `geetest-solver.test.mjs`）；`check-plugin.mjs --load` 0 fail；隐私扫描通过。
+
 ## 0.7.5 — 2026-12-28（网页登录自动捕捉 Cookie + 自动签到）
 
 - 新增登录方式 **「Loomy 网页登录（自动捕捉 Cookie）」**：在系统默认浏览器完成 Loomy 网页登录（手机短信/微信 + 极验滑块），插件临时接管 `HKCU\Software\Classes\loomy-desktop\shell\open\command` 为本地回调转发器，自动捕获浏览器跳转的 `loomy-desktop://auth/callback`，校验 state/request_id 后走 `/api/auth/desktop/token` 换到 `Set-Cookie: loomy_web_session`，再 `buildAuthFromCookie` 完成登录；正常完成/取消/超时/进程退出恢复原协议处理器并清理临时文件。

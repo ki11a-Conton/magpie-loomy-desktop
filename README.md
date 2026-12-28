@@ -1,6 +1,6 @@
 # Loomy Agent 插件 · 免费模型版
 
-magpie / OpenCode 供应商插件，provider id `loomy-desktop`，版本 **0.7.5**。
+magpie / OpenCode 供应商插件，provider id `loomy-desktop`，版本 **0.7.6**。
 
 ## 安装
 
@@ -20,6 +20,7 @@ magpie plugin add git+ssh://git@github.com/providers-aaaa/magpie-loomy-desktop-f
 短信模型会话固定有效期，缺少网页 Cookie 时无法自动续期。
 每日签到奖励当前实测2000积分，按北京时间00:00重置并需领取；卡片区分每日剩余、永久及总积分。
 自动签到与社区插件同款，使用网页会话 `loomy_web_session` 直接签；只有短信/令牌登录、没有网页 Cookie 的账号自动签到会明确提示补 Cookie，手动签到仍可用账号令牌。
+遇到服务端强制的极验 Geetest V4 滑块（409 `FREE_REWARD_VERIFICATION_REQUIRED`）时，插件自动调用本地 Python + vendored PyPasser 求解（纯 HTTP，约 1–3 秒）并完成签到；无需人工拖滑块。需要本机 Python 3 与 `httpx cryptography numpy pillow`，缺失时自动退回打开人工验证页。
 
 ## 模型与能力
 

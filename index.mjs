@@ -7,6 +7,7 @@ import {
   WORKSPACE_BASE,
 } from './src/constants.mjs'
 import { EvidenceManager } from './src/evidence.mjs'
+import { createGeetestSolver } from './src/geetest-solver.mjs'
 import { startPasteLogin, toAuthSuccess } from './src/login.mjs'
 import { startSmsLogin, normalizePhone } from './src/account-login.mjs'
 import { startWebLogin } from './src/web-login.mjs'
@@ -82,6 +83,7 @@ function LoomyDesktopAuthPlugin(input = {}) {
     evidence,
     log,
     actionsSupported,
+    solver: createGeetestSolver({ log }),
   })
   const quotaFarm = createQuotaFarm({
     fetchImpl: fetch,

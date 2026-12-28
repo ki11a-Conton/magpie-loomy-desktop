@@ -188,6 +188,7 @@ export function createPointsService({
   actionsSupported = false,
   openUrl = openInDefaultBrowser,
   geetest = null,
+  solver = null,
   now = Date.now,
   fetchImpl = fetch,
 } = {}) {
@@ -267,6 +268,36 @@ export function createPointsService({
     return result
   }
 
+  async function solveChallenge({ auth, client, challenge, today, expectedAvailable, allowInteractive = false }) {
+    if (!solver) return null
+    let materials
+    try {
+      materials = await solver.solve(challenge.captchaId)
+    } catch (error) {
+      log(`[loomy-desktop] ${clipText(error?.message ?? error, 200)}，回退到人工验证`)
+      return null
+    }
+    try {
+      await client.verifyReward({ verificationId: challenge.verificationId, ...materials })
+    } catch (error) {
+      if (isAuthError(error)) return { kind: 'auth-expired', message: 'Loomy 登录态已失效，请重新登录' }
+      log(`[loomy-desktop] Geetest 验证材料提交失败：${clipText(error?.message ?? error, 200)}，回退到人工验证`)
+      return null
+    }
+    const retried = await claimWithEvidence({
+      auth,
+      client,
+      businessDate: today,
+      verificationId: challenge.verificationId,
+      allowEvidence: true,
+      allowInteractive,
+      expectedAvailable,
+    })
+    if (retried.kind === 'claimed' || retried.kind === 'done') return retried
+    log(`[loomy-desktop] Geetest 自动验证后签到未确认：${clipText(retried.message ?? retried.kind, 200)}`)
+    return null
+  }
+
   async function startGeetestVerification({ auth, client, challenge, today, expectedAvailable }) {
     const { id, url } = await verifyServer.createSession({
       captchaId: challenge.captchaId,
@@ -338,10 +369,31 @@ export function createPointsService({
       return { outcome: 'failed', message: `未签到：Loomy 网页签到返回 HTTP ${res.status}，网页会话 loomy_web_session 多半已失效，请在网页重新登录后复制新的值（Loomy 网页 Cookie 粘贴）${said ? `（${said}）` : ''}` }
     }
     if (res.status === 409 && payload?.code === REWARD_VERIFICATION_REQUIRED) {
+      if (solver) {
+        const challenge = rewardChallengeFrom(payload)
+        let client = null
+        try { client = clientFor(auth) } catch { }
+        if (client && challenge?.captchaId && challenge?.verificationId) {
+          const solved = await solveChallenge({
+            auth, client, challenge, today: date, expectedAvailable: false, allowInteractive: false,
+          })
+          if (solved && (solved.kind === 'claimed' || solved.kind === 'done')) {
+            const amount = numberOrNull(solved.amount)
+            return {
+              outcome: 'done',
+              message: `今日（${date}）签到已确认${amount != null ? `：每日赠送 ${amount} 积分` : ''}（已自动通过极验滑块验证）`,
+              ...(typeof solved.dailyCheckIn?.resetsAt === 'string' && solved.dailyCheckIn.resetsAt ? { until: solved.dailyCheckIn.resetsAt } : {}),
+            }
+          }
+          if (solved?.kind === 'auth-expired') {
+            return { outcome: 'failed', message: '未签到：Loomy 登录态已失效，请重新登录' }
+          }
+        }
+      }
       return {
         outcome: 'captcha',
         until: nextBeijingMidnightIso(now()),
-        message: '今日签到需要安全验证（极验 Geetest）：服务端强制要求人工滑块，自动任务不会弹窗；请点 Loomy 账号卡片上的「立即签到」打开验证页，滑过后会自动完成今日签到',
+        message: '今日签到需要安全验证（极验 Geetest）：自动求解未成功，请点 Loomy 账号卡片上的「立即签到」打开验证页，滑过后会自动完成今日签到',
       }
     }
     if (!res.ok) return { outcome: 'failed', message: `未签到：Loomy 网页签到返回 HTTP ${res.status}${said ? `：${said}` : ''}` }
@@ -386,6 +438,17 @@ export function createPointsService({
     }
     if (result.kind === 'auth-expired') return webSessionIssue(auth)
     if (result.kind === 'needs-verification') {
+      const solved = await solveChallenge({
+        auth, client, challenge: result.challenge, today, expectedAvailable, allowInteractive: true,
+      })
+      if (solved?.kind === 'claimed') {
+        return {
+          message: `签到成功，获得 ${solved.amount ?? '?'} 每日积分（已自动通过极验滑块验证）`,
+          credit: solved.amount ?? undefined,
+        }
+      }
+      if (solved?.kind === 'done') return { message: `${solved.message}（已自动通过极验滑块验证）` }
+      if (solved?.kind === 'auth-expired') return webSessionIssue(auth)
       const page = await startGeetestVerification({
         auth, client, challenge: result.challenge, today, expectedAvailable,
       })

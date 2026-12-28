@@ -34,7 +34,7 @@ jobs:
           name="magpie-loomy-desktop-free"
           stage="dist/${name}"
           mkdir -p "$stage"
-          cp -r index.mjs src scripts README.md LICENSE CHANGELOG.md SECURITY.md CONTRIBUTING.md docs "$stage/"
+          cp -r index.mjs src scripts vendor README.md LICENSE CHANGELOG.md SECURITY.md CONTRIBUTING.md docs "$stage/"
           cp package.json "$stage/"
           (cd dist && zip -r "${name}-v${version}.zip" "$name" >/dev/null)
           tar -czf "dist/${name}-v${version}.tar.gz" -C dist "$name"
