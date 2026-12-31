@@ -86,6 +86,7 @@ describe('check-in with automatic Geetest solving', () => {
     const calls = []
     const service = createPointsService({
       clientFor: () => ({
+        pointsSummary: async () => ({ permanent: 1000, daily: 0, dailyCheckIn: { status: 'available', amount: 2000, businessDate: today, resetsAt: resetIso } }),
         verifyReward: async (materials) => { calls.push({ kind: 'verify', materials }); return { verified: true } },
         dailyCheckIn: async ({ businessDate, verificationId }) => {
           calls.push({ kind: 'checkin', businessDate, verificationId })
@@ -97,10 +98,6 @@ describe('check-in with automatic Geetest solving', () => {
           return claimed()
         },
       }),
-      fetchImpl: async (url, init) => {
-        calls.push({ kind: 'preflight', url, body: JSON.parse(init.body) })
-        return Response.json({ success: false, code: REWARD_VERIFICATION_REQUIRED, error: '请完成安全验证后领取奖励', ...challenge }, { status: 409 })
-      },
       solver: { solve: async (captchaId) => { calls.push({ kind: 'solve', captchaId }); return MATERIALS } },
     })
     const result = await service.autoCheckin(async () => auth)
@@ -108,7 +105,7 @@ describe('check-in with automatic Geetest solving', () => {
     expect(result.message).toContain(`今日（${today}）签到已确认`)
     expect(result.message).toContain('2000')
     expect(result.message).toContain('自动通过极验')
-    expect(calls.map((c) => c.kind)).toEqual(['preflight', 'solve', 'verify', 'checkin'])
+    expect(calls.map((c) => c.kind)).toEqual(['checkin', 'solve', 'verify', 'checkin'])
     expect(calls[1].captchaId).toBe('cap-12345678')
     expect(calls[2].materials).toEqual({ verificationId: 'ver-12345678', ...MATERIALS })
     expect(calls[3].verificationId).toBe('ver-12345678')
@@ -116,8 +113,11 @@ describe('check-in with automatic Geetest solving', () => {
 
   test('auto checkin falls back to the captcha outcome when the solver fails', async () => {
     const service = createPointsService({
-      fetchImpl: async () => Response.json({ success: false, code: REWARD_VERIFICATION_REQUIRED, error: '请完成安全验证后领取奖励', ...challenge }, { status: 409 }),
-      clientFor: () => ({ verifyReward: async () => ({}), dailyCheckIn: async () => claimed() }),
+      clientFor: () => ({
+        pointsSummary: async () => ({ permanent: 1000, daily: 0, dailyCheckIn: { status: 'available', amount: 2000, businessDate: today, resetsAt: resetIso } }),
+        verifyReward: async () => ({}),
+        dailyCheckIn: async () => { throw new LoomyApiError('需要安全验证', { status: 409, code: REWARD_VERIFICATION_REQUIRED, payload: challenge }) },
+      }),
       solver: { solve: async () => { throw new Error('python missing') } },
     })
     const result = await service.autoCheckin(async () => auth)

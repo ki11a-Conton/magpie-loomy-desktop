@@ -17,12 +17,29 @@ test('model token authenticates points and daily checkin without cookie', async 
   }
 })
 
-test('model-only account reads real balances; auto checkin still needs the web session cookie', async () => {
+test('model-only account reads balances and auto checkin claims through the account token client', async () => {
   const date = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date())
-  const service = createPointsService({ clientFor: () => ({ pointsSummary: async () => ({ permanent: 10, daily: 2000, dailyCheckIn: { status: 'claimed', amount: 2000, businessDate: date } }) }) })
+  const resetIso = new Date(Date.now() + 3600_000).toISOString()
+  const claims = []
+  const service = createPointsService({
+    clientFor: (auth) => {
+      expect(auth.cookie).toBeUndefined()
+      expect(auth.access).toBe('valid')
+      return {
+        pointsSummary: async () => ({ permanent: 10, daily: 0, dailyCheckIn: { status: 'available', amount: 2000, businessDate: date, resetsAt: resetIso } }),
+        dailyCheckIn: async (args) => {
+          claims.push(args)
+          return { dailyCheckIn: { status: 'claimed', amount: 2000, businessDate: date, resetsAt: resetIso } }
+        },
+      }
+    },
+  })
   const auth = { access: 'valid', expires: Date.now() + 60000 }
-  expect((await service.usage(auth)).windows.map(w => w.balance)).toEqual([2000, 10, 2010])
+  expect((await service.usage(auth)).windows.map((w) => w.balance)).toEqual([0, 10, 10])
   const checkin = await service.autoCheckin(() => auth)
-  expect(checkin.outcome).toBe('failed')
-  expect(checkin.message).toContain('loomy_web_session')
+  expect(checkin.outcome).toBe('done')
+  expect(checkin.message).toContain(`今日（${date}）签到已确认`)
+  expect(checkin.message).toContain('2000')
+  expect(claims).toHaveLength(1)
+  expect(claims[0].businessDate).toBe(date)
 })

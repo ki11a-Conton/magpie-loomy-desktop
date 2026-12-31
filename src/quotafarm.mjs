@@ -654,6 +654,10 @@ function modelTokenOf(auth) {
   return ''
 }
 
+function hasWorkspaceAuth(auth) {
+  return Boolean(authCookieOf(auth) || modelTokenOf(auth))
+}
+
 function workspaceBaseFor(auth, fallbackBase) {
   const raw = (isPlainObject(auth) && typeof auth.workspaceBase === 'string' && auth.workspaceBase) || fallbackBase || DEFAULT_WORKSPACE_BASE
   return String(raw).replace(/\/+$/, '')
@@ -699,6 +703,7 @@ export function buildWorkspaceRequest({
     Accept: 'application/json',
     'X-Loomy-Client': clientHeader || clientHeaderFor(auth, undefined),
     ...(cookie ? { Cookie: cookie } : {}),
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
     ...(hasBody ? { 'Content-Type': 'application/json' } : {}),
     ...(verb !== 'GET' && verb !== 'HEAD' ? { Origin: new URL(base).origin } : {}),
     ...(tokenHeader && token ? { token } : {}),
@@ -1564,7 +1569,7 @@ export function createQuotaFarm(deps = {}) {
       return null
     }
   }
-  const notAuthenticated = (message = '请先登录 Loomy（缺少 Cookie / 会话）') => ({
+  const notAuthenticated = (message = '请先登录 Loomy（缺少会话凭据）') => ({
     ok: false,
     kind: 'not-authenticated',
     code: 'NOT_AUTHENTICATED',
@@ -1782,7 +1787,7 @@ export function createQuotaFarm(deps = {}) {
   }
 
   async function summaryFor(auth, { signal } = {}) {
-    if (!authCookieOf(auth)) throw new QuotaFarmError('请先登录 Loomy（缺少 loomy_web_session Cookie）', { status: 401, code: 'NOT_AUTHENTICATED', authExpired: true })
+    if (!hasWorkspaceAuth(auth)) throw new QuotaFarmError('请先登录 Loomy（缺少会话凭据）', { status: 401, code: 'NOT_AUTHENTICATED', authExpired: true })
     const data = await ws(auth, 'auth/points-summary', { signal })
     return normalizeSummary(data)
   }
@@ -2266,7 +2271,7 @@ export function createQuotaFarm(deps = {}) {
   async function runDaily(options = {}) {
     const auth = options.auth || await getAuthSafe()
     if (!auth) return { ...notAuthenticated(), date: beijingDateString(new Date(now())), errors: [], pending: [] }
-    if (!authCookieOf(auth)) return { ...notAuthenticated(), date: beijingDateString(new Date(now())), errors: [], pending: [] }
+    if (!hasWorkspaceAuth(auth)) return { ...notAuthenticated(), date: beijingDateString(new Date(now())), errors: [], pending: [] }
     const key = accountKeyOf(auth)
     const date = beijingDateString(new Date(now()))
     const acc = ensureAccountState(state, key)
@@ -2356,9 +2361,7 @@ export function createQuotaFarm(deps = {}) {
         else if (r.kind === 'auth-expired') {
           report.authExpired = true
           pushError('daily-check-in', r)
-        } else if (r.ok) {
-          if (r.kind === 'claimed' && Number.isFinite(Number(r.amount))) report.claimedPoints += Number(r.amount) || 0
-        } else if (!isBenign(r)) pushError('daily-check-in', r)
+        } else if (!r.ok && !isBenign(r)) pushError('daily-check-in', r)
       } catch (error) {
         const failure = failureFromError(error)
         report.checkIn = failure
@@ -2477,6 +2480,14 @@ export function createQuotaFarm(deps = {}) {
       const failure = failureFromError(error)
       if (failure.kind === 'auth-expired') report.authExpired = true
     }
+    const checkInAmount = report.checkIn?.ok === true && report.checkIn.kind === 'claimed' ? Number(report.checkIn.amount) || 0 : 0
+    let extraPoints = 0
+    if (report.summaryBefore && report.summaryAfter
+      && Number.isFinite(Number(report.summaryBefore.total)) && Number.isFinite(Number(report.summaryAfter.total))) {
+      extraPoints = Math.max(0, Number(report.summaryAfter.total) - Number(report.summaryBefore.total) - checkInAmount)
+    }
+    report.extraPoints = extraPoints
+    report.claimedPoints = checkInAmount + extraPoints
     const balanceSummary = report.summaryAfter || report.summaryBefore
     if (balanceSummary) {
       const info = quotaInfoFromSummary(balanceSummary, { now: now() })
@@ -2631,37 +2642,37 @@ export function createQuotaFarm(deps = {}) {
 
   async function pubClaimFirstLogin(options = {}) {
     const auth = options.auth || await getAuthSafe()
-    if (!auth || !authCookieOf(auth)) return notAuthenticated()
+    if (!auth || !hasWorkspaceAuth(auth)) return notAuthenticated()
     return claimFirstLoginFor(auth, { signal: options.signal })
   }
 
   async function pubClaimDailyCheckIn(options = {}) {
     const auth = options.auth || await getAuthSafe()
-    if (!auth || !authCookieOf(auth)) return notAuthenticated()
+    if (!auth || !hasWorkspaceAuth(auth)) return notAuthenticated()
     return claimDailyCheckInFor(auth, options)
   }
 
   async function pubClaimActivation(options = {}) {
     const auth = options.auth || await getAuthSafe()
-    if (!auth || !authCookieOf(auth)) return notAuthenticated()
+    if (!auth || !hasWorkspaceAuth(auth)) return notAuthenticated()
     return claimActivationFor(auth, { inviteCode: options.inviteCode ?? options.code, signal: options.signal })
   }
 
   async function pubRedeemCode(options = {}) {
     const auth = options.auth || await getAuthSafe()
-    if (!auth || !authCookieOf(auth)) return notAuthenticated()
+    if (!auth || !hasWorkspaceAuth(auth)) return notAuthenticated()
     return redeemCodeFor(auth, { code: options.code ?? options.redemptionCode, signal: options.signal })
   }
 
   async function pubInvitations(options = {}) {
     const auth = options.auth || await getAuthSafe()
-    if (!auth || !authCookieOf(auth)) return notAuthenticated()
+    if (!auth || !hasWorkspaceAuth(auth)) return notAuthenticated()
     return invitationsFor(auth, { signal: options.signal })
   }
 
   async function pubOnboardingTasks(options = {}) {
     const auth = options.auth || await getAuthSafe()
-    if (!auth || !authCookieOf(auth)) return notAuthenticated()
+    if (!auth || !hasWorkspaceAuth(auth)) return notAuthenticated()
     return onboardingTasksFor(auth, { signal: options.signal })
   }
 
@@ -2676,37 +2687,37 @@ export function createQuotaFarm(deps = {}) {
       key = options.key
     }
     const auth = options.auth || await getAuthSafe()
-    if (!auth || !authCookieOf(auth)) return notAuthenticated()
+    if (!auth || !hasWorkspaceAuth(auth)) return notAuthenticated()
     return claimOnboardingTaskFor(auth, key, options)
   }
 
   async function pubFarmOnboarding(options = {}) {
     const auth = options.auth || await getAuthSafe()
-    if (!auth || !authCookieOf(auth)) return notAuthenticated()
+    if (!auth || !hasWorkspaceAuth(auth)) return notAuthenticated()
     return farmOnboardingFor(auth, options)
   }
 
   async function pubClaimPetWorkReward(options = {}) {
     const auth = options.auth || await getAuthSafe()
-    if (!auth || !authCookieOf(auth)) return notAuthenticated()
+    if (!auth || !hasWorkspaceAuth(auth)) return notAuthenticated()
     return claimPetWorkRewardFor(auth, options)
   }
 
   async function pubTeamBalance(options = {}) {
     const auth = options.auth || await getAuthSafe()
-    if (!auth || !authCookieOf(auth)) return notAuthenticated()
+    if (!auth || !hasWorkspaceAuth(auth)) return notAuthenticated()
     return teamBalanceFor(auth, { signal: options.signal })
   }
 
   async function pubTeamDailyLimit(options = {}) {
     const auth = options.auth || await getAuthSafe()
-    if (!auth || !authCookieOf(auth)) return notAuthenticated()
+    if (!auth || !hasWorkspaceAuth(auth)) return notAuthenticated()
     return teamDailyLimitFor(auth, { signal: options.signal })
   }
 
   async function pubSetTeamDailyLimit(options = {}) {
     const auth = options.auth || await getAuthSafe()
-    if (!auth || !authCookieOf(auth)) return notAuthenticated()
+    if (!auth || !hasWorkspaceAuth(auth)) return notAuthenticated()
     return setTeamDailyLimitFor(auth, options)
   }
 

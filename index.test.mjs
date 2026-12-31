@@ -397,37 +397,34 @@ describe('check-in flows', () => {
     }
   }
 
-  function webCheckinService(respond, calls = []) {
-    return createPointsService({
-      clientFor: () => { throw new Error('自动签到不应调用积分摘要或设备证据') },
-      fetchImpl: async (url, init) => {
-        calls.push({ url, init })
-        return typeof respond === 'function' ? respond(url, init) : respond
-      },
-    })
-  }
-
-  function claimedReply(overrides = {}) {
-    return workspaceOk({
-      dailyCheckIn: { status: 'claimed', amount: 2000, businessDate: today, resetsAt: resetIso, ...overrides },
-    })
-  }
-
-  test('auto checkin posts only the web session cookie and Beijing businessDate', async () => {
+  function autoCheckinService({ summary, claim, verifyReward } = {}) {
     const calls = []
-    const service = webCheckinService(claimedReply(), calls)
-    const result = await service.autoCheckin(async () => baseAuth({ cookie: 'loomy_web_session=web-cookie', refresh: '' }))
-    expect(calls).toHaveLength(1)
-    const { url, init } = calls[0]
-    expect(url).toBe(`${WORKSPACE_BASE}/api/workspace/points/daily-check-in`)
-    expect(init.method).toBe('POST')
-    expect(init.redirect).toBe('manual')
-    const headers = new Headers(init.headers)
-    expect(headers.get('cookie')).toBe('loomy_web_session=web-cookie')
-    expect(headers.get('content-type')).toBe('application/json')
-    expect(headers.get('authorization')).toBeNull()
-    expect(headers.get('x-loomy-device-token')).toBeNull()
-    expect(JSON.parse(init.body)).toEqual({ businessDate: today })
+    const resolve = async (value) => (typeof value === 'function' ? value() : value)
+    const service = createPointsService({
+      clientFor: () => ({
+        pointsSummary: async () => {
+          calls.push({ kind: 'summary' })
+          return resolve(summary ?? summaryWith('available'))
+        },
+        dailyCheckIn: async (args) => {
+          calls.push({ kind: 'claim', args })
+          return resolve(claim ?? { dailyCheckIn: { status: 'claimed', amount: 2000, businessDate: today, resetsAt: resetIso } })
+        },
+        verifyReward: async (materials) => {
+          calls.push({ kind: 'verify', materials })
+          return resolve(verifyReward ?? { verified: true })
+        },
+      }),
+    })
+    return { service, calls }
+  }
+
+  test('auto checkin claims through the account token path for a Beijing business date', async () => {
+    const { service, calls } = autoCheckinService({})
+    const result = await service.autoCheckin(async () => baseAuth({ cookie: '', refresh: '', access: 'tok-only' }))
+    expect(calls.map((c) => c.kind)).toEqual(['summary', 'claim'])
+    expect(calls[1].args.businessDate).toBe(today)
+    expect(calls[1].args.verificationId).toBeUndefined()
     expect(result.outcome).toBe('done')
     expect(result.message).toContain(`今日（${today}）签到已确认`)
     expect(result.message).toContain('2000')
@@ -435,60 +432,54 @@ describe('check-in flows', () => {
     expect(result.credit).toBeUndefined()
   })
 
-  test('auto checkin treats the returned claimed day as done and never reports a fresh credit', async () => {
-    let posts = 0
-    const service = webCheckinService(() => { posts += 1; return claimedReply() })
+  test('auto checkin treats an already claimed day as done without posting again', async () => {
+    const { service, calls } = autoCheckinService({ summary: summaryWith('claimed') })
     const first = await service.autoCheckin(async () => baseAuth())
     const second = await service.autoCheckin(async () => baseAuth())
-    expect(posts).toBe(2)
+    expect(calls.filter((c) => c.kind === 'claim')).toHaveLength(0)
     expect(first.outcome).toBe('done')
     expect(second.outcome).toBe('done')
     expect(second.credit).toBeUndefined()
-    expect(second.message).toContain('签到已确认')
+    expect(second.message).toContain('已签到')
   })
 
-  test('auto checkin fails without a web session cookie and sends nothing', async () => {
-    let fetched = 0
-    const service = createPointsService({ fetchImpl: async () => { fetched += 1; return claimedReply() } })
-    const result = await service.autoCheckin(async () => baseAuth({ cookie: '', refresh: '' }))
+  test('auto checkin fails without any credential and sends nothing', async () => {
+    const { service, calls } = autoCheckinService({})
+    const result = await service.autoCheckin(async () => baseAuth({ cookie: '', refresh: '', access: '' }))
     expect(result.outcome).toBe('failed')
-    expect(result.message).toContain('loomy_web_session')
-    expect(fetched).toBe(0)
+    expect(result.message).toContain('未登录')
+    expect(calls).toHaveLength(0)
   })
 
-  test('auto checkin reports an expired web session on 401 or a redirect without touching the model sign-in', async () => {
-    for (const status of [401, 302]) {
-      const response = status === 302
-        ? new Response(null, { status, headers: { location: 'https://loomy.xunfei.cn/login' } })
-        : workspaceErr('UNAUTHENTICATED', '请先登录', 401)
-      const service = webCheckinService(response)
-      const result = await service.autoCheckin(async () => baseAuth())
-      expect(result.outcome).toBe('failed')
-      expect(result.message).toContain(`HTTP ${status}`)
-      expect(result.message).toContain('多半已失效')
-      expect(result.signIn).toBeUndefined()
-    }
+  test('auto checkin reports auth errors without changing the model sign-in state', async () => {
+    const unauthorized = () => { throw new LoomyApiError('请先登录', { status: 401, code: 'UNAUTHENTICATED' }) }
+    const kept = await autoCheckinService({ summary: unauthorized }).service.autoCheckin(async () => baseAuth())
+    expect(kept.outcome).toBe('failed')
+    expect(kept.message).toContain('鉴权失败')
+    expect(kept.message).toContain('模型登录仍有效')
+    expect(kept.signIn).toBeUndefined()
+    const expired = await autoCheckinService({ summary: unauthorized }).service.autoCheckin(async () => baseAuth({ access: '', expires: Date.now() - 1000 }))
+    expect(expired.outcome).toBe('failed')
+    expect(expired.message).toContain('已失效')
+    expect(expired.signIn).toBeUndefined()
   })
 
-  test('auto checkin reports upstream HTTP errors verbatim', async () => {
-    const service = webCheckinService(workspaceErr('SOMETHING_ELSE', '领取奖励需要完成安全验证', 409))
-    const result = await service.autoCheckin(async () => baseAuth())
+  test('auto checkin reports upstream errors verbatim', async () => {
+    const claim = () => { throw new LoomyApiError('领取奖励需要完成安全验证', { status: 409, code: 'SOMETHING_ELSE' }) }
+    const result = await autoCheckinService({ claim }).service.autoCheckin(async () => baseAuth())
     expect(result.outcome).toBe('failed')
-    expect(result.message).toContain('HTTP 409')
-    expect(result.message).toContain('SOMETHING_ELSE')
     expect(result.message).toContain('领取奖励需要完成安全验证')
   })
 
   test('auto checkin reports the mandatory Geetest step as captcha and points to the manual action', async () => {
-    const service = webCheckinService(jsonResponse({
-      success: false,
-      code: REWARD_VERIFICATION_REQUIRED,
-      error: '请完成安全验证后领取奖励',
-      verificationId: 'ver-409',
-      captchaId: 'captcha-409',
-      expiresAt: Date.now() + 300_000,
-    }, { status: 409 }))
-    const result = await service.autoCheckin(async () => baseAuth())
+    const claim = () => {
+      throw new LoomyApiError('请完成安全验证后领取奖励', {
+        status: 409,
+        code: REWARD_VERIFICATION_REQUIRED,
+        payload: { verificationId: 'ver-409', captchaId: 'captcha-409', expiresAt: Date.now() + 300_000 },
+      })
+    }
+    const result = await autoCheckinService({ claim }).service.autoCheckin(async () => baseAuth())
     expect(result.outcome).toBe('captcha')
     expect(Date.parse(result.until)).toBeGreaterThan(Date.now())
     expect(result.message).toContain('安全验证')
@@ -497,22 +488,21 @@ describe('check-in flows', () => {
   })
 
   test('auto checkin refuses unconfirmed replies instead of reporting success', async () => {
-    const wrongDay = await webCheckinService(claimedReply({ businessDate: '2026-01-01' })).autoCheckin(async () => baseAuth())
-    expect(wrongDay.outcome).toBe('failed')
-    expect(wrongDay.message).toContain(`未确认今日（${today}）签到`)
-    const pending = await webCheckinService(claimedReply({ status: 'available' })).autoCheckin(async () => baseAuth())
+    const pending = await autoCheckinService({
+      claim: { dailyCheckIn: { status: 'available', amount: 2000, businessDate: today, resetsAt: resetIso } },
+    }).service.autoCheckin(async () => baseAuth())
     expect(pending.outcome).toBe('failed')
-    const notSuccess = await webCheckinService(workspaceErr('SOMETHING', 'nope', 200)).autoCheckin(async () => baseAuth())
-    expect(notSuccess.outcome).toBe('failed')
-    const garbage = await webCheckinService(new Response('<html>login</html>', { status: 200 })).autoCheckin(async () => baseAuth())
+    expect(pending.message).toContain('待签到')
+    const garbage = await autoCheckinService({ claim: {} }).service.autoCheckin(async () => baseAuth())
     expect(garbage.outcome).toBe('failed')
+    expect(garbage.message).toContain(`未确认今日（${today}）签到`)
   })
 
   test('auto checkin reports network failure', async () => {
-    const service = createPointsService({ fetchImpl: async () => { throw new Error('connect ECONNREFUSED') } })
-    const result = await service.autoCheckin(async () => baseAuth())
+    const summary = () => { throw new Error('connect ECONNREFUSED') }
+    const result = await autoCheckinService({ summary }).service.autoCheckin(async () => baseAuth())
     expect(result.outcome).toBe('failed')
-    expect(result.message).toContain('每日签到请求失败')
+    expect(result.message).toContain('读取积分失败')
     expect(result.message).toContain('ECONNREFUSED')
   })
 

@@ -34,7 +34,8 @@ test('model-only sign-in stays valid on a temporary points failure', async () =>
   expect(calls).toBe(1)
   const checkin = await service.autoCheckin(() => modelAuth)
   expect(checkin.outcome).toBe('failed')
-  expect(checkin.message).toContain('loomy_web_session')
+  expect(checkin.message).toContain('读取积分失败')
+  expect(checkin.message).not.toContain('loomy_web_session')
 })
 
 test('expired web cookie does not invalidate a valid model session', async () => {
@@ -46,7 +47,8 @@ test('expired web cookie does not invalidate a valid model session', async () =>
   expect((await service.usage(auth)).signIn).toBe('kept')
   const checkin = await service.autoCheckin(() => auth)
   expect(checkin.outcome).toBe('failed')
-  expect(checkin.message).toContain('HTTP 401')
+  expect(checkin.message).toContain('鉴权失败')
+  expect(checkin.message).toContain('模型登录仍有效')
   expect(checkin.signIn).toBeUndefined()
   expect((await service.action(() => auth, {}, { id: 'loomy-checkin' })).signIn).toBe('kept')
 })

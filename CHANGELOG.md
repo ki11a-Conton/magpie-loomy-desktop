@@ -2,6 +2,15 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/)。
 
+## 0.7.7 — 2026-12-31（统一鉴权：自动签到/一键收菜支持纯账号令牌）
+
+- **自动签到不再 Cookie-only**：`src/points.mjs` 重写为 `checkinCore(auth, { interactive })`，自动签到与手动签到共用同一条 `clientFor(auth)`（`WorkspaceClient`）流程：`GET auth/points-summary`（Bearer/Cookie 均可）→ 当天已 `claimed` 直接返回已签到 → 未签则 `POST points/daily-check-in {businessDate}` → 409 极验走 `solveChallenge` 自动求解 → 失败时自动返回 `captcha`（不弹窗），手动打开人工验证页。纯短信/令牌账号（无 `loomy_web_session`）自动签到可用；删除「每日签到要用网页会话」误导文案与 `NO_WEB_SESSION`。
+- **配额农场（`loomy-farm`/`runDaily`/`summary`/首登/onboarding/pet-work/邀请/团队）支持纯账号令牌**：`quotafarm.mjs` 新增 `hasWorkspaceAuth`（Cookie 或 `access/session/token`），`buildWorkspaceRequest` 对所有工作区请求附 `Authorization: Bearer <access>`（有 Cookie 同时保留）；移除各入口的 `authCookieOf` 强制门槛。2026-12-31 纯令牌账号实测 `GET auth/points-summary`、`GET onboarding/tasks`、`POST points/first-login`、`POST onboarding/tasks/complete` 全部通过。
+- **一键收菜与自动收菜接入极验求解器**：`index.mjs` 共用 `geetestSolver`，给 `createQuotaFarm` 注入 `solveVerification`，农场奖励需验证时自动解滑块。
+- **`claimedPoints` 不再是 0**：`runDaily` 统计 `checkInAmount + extraPoints`，`extraPoints = max(0, 总积分After - 总积分Before - 签到金额)`（新增字段），`includeCheckIn:false` 时只统计农场奖励增量；`LOOMY_DESKTOP_AUTO_FARM=1` 不再要求 Cookie，且仅按 `claimedPoints > 0` 追加「额外收菜 +N 积分」，不再被 `report.ok` 拦截。
+- **测试更新**：`token-points`/`points-auth`/`checkin-background`/`geetest-solver`/`index` 改为新鉴权语义，`quotafarm.test.mjs` 新增 5 个纯令牌/增量用例；`bun test` 287 pass / 0 fail / 2106 expect / 19 files。
+- **真机验证（纯令牌账号，无 Cookie）**：`auth.checkin` → `{outcome:'done', message:'今日（2026-12-31）已签到：每日积分 2000', until:'2026-12-31T16:00:00.000Z'}`（332ms）；`auth.action loomy-farm` → `{message:'配额农场：2026-12-31'}`（382ms）。
+
 ## 0.7.6 — 2026-12-29（签到极验 V4 自动求解）
 
 - 签到遇到 409 `FREE_REWARD_VERIFICATION_REQUIRED` 时不再必须人工拖滑块：新增 `src/geetest-solver.mjs` + `scripts/geetest_v4_solve.py`，用 vendored PyPasser（`vendor/pypasser`，MIT）纯 HTTP 求解极验 Geetest V4（`/load` → 滑块 CV → PoW + RSA/AES 签名 → `/verify` → `seccode`），取 `lot_number / captcha_output / pass_token / gen_time` 后走 `POST points/reward-verification/verify`，再带 `X-Loomy-Reward-Verification` 重放 `points/daily-check-in`。

@@ -2093,3 +2093,101 @@ describe('归一化与奖励验证辅助', () => {
     expect(VERIFIED_ONBOARDING_KEYS).toEqual(['first_message', 'pick_skill', 'generate_ppt'])
   })
 })
+
+// ── 12. 账号令牌（无 Cookie）收割与增量统计 ───────────────────────────────────
+
+describe('账号令牌（无 Cookie）收割', () => {
+  const TOKEN_ONLY = { access: 'tok-only', userId: 'u-token', accountId: 'u-token' }
+
+  test('纯令牌账号 runDaily 全链路带 Bearer 且不依赖 Cookie', async () => {
+    const routes = {
+      'GET /api/workspace/auth/points-summary': () => ok({ permanent: 0, daily: 0, dailyCheckIn: AVAILABLE_TODAY }),
+      'POST /api/workspace/points/first-login': ok({ alreadyProcessed: true, dailyQuota: 0 }),
+      'POST /api/workspace/points/daily-check-in': ok({ dailyCheckIn: CLAIMED_TODAY }),
+      'GET /api/workspace/onboarding/tasks': ok({ tasks: { ...ALL_FALSE_TASKS }, earned: 0, total: 60 }),
+      'POST /api/workspace/onboarding/tasks/complete': ok({ alreadyCompleted: false, balance: 100 }),
+    }
+    const { farm, calls } = makeFarm(routes, { auth: TOKEN_ONLY })
+    const r = await farm.runDaily()
+    expect(r.ok).toBe(true)
+    expect(r.authExpired).toBe(false)
+    expect(r.checkIn.kind).toBe('claimed')
+    expect(r.onboarding.claimedKeys).toEqual([...ONBOARDING_KEYS])
+    expect(calls.length).toBeGreaterThan(0)
+    for (const c of calls) {
+      expect(c.headers.authorization).toBe('Bearer tok-only')
+      expect(c.headers.cookie).toBeUndefined()
+    }
+    expect(countCalls(calls, 'POST', '/api/workspace/points/daily-check-in')).toBe(1)
+  })
+
+  test('buildWorkspaceRequest 对带令牌账号附加 Authorization', () => {
+    const req = buildWorkspaceRequest({ auth: TOKEN_ONLY, path: 'onboarding/tasks' })
+    expect(req.headers.Authorization).toBe('Bearer tok-only')
+    expect(req.headers.Cookie).toBeUndefined()
+    const both = buildWorkspaceRequest({ auth: AUTH, path: 'points/first-login', method: 'POST', body: {} })
+    expect(both.headers.Authorization).toBe('Bearer model-session-token')
+    expect(both.headers.Cookie).toBe('loomy_web_session=test-cookie')
+  })
+
+  test('纯令牌账号 summary/onboarding 公开入口可用', async () => {
+    const routes = {
+      'GET /api/workspace/auth/points-summary': ok({ permanent: 10, daily: 20, dailyCheckIn: CLAIMED_TODAY }),
+      'GET /api/workspace/onboarding/tasks': ok({ tasks: { ...ALL_TRUE_TASKS }, earned: 60, total: 60 }),
+    }
+    const { farm, calls } = makeFarm(routes, { auth: TOKEN_ONLY })
+    const summary = await farm.summary({ auth: TOKEN_ONLY })
+    expect(summary.ok).toBe(true)
+    expect(summary.total).toBe(30)
+    const tasks = await farm.onboardingTasks({ auth: TOKEN_ONLY })
+    expect(tasks.ok).toBe(true)
+    expect(calls.every((c) => c.headers.authorization === 'Bearer tok-only')).toBe(true)
+  })
+
+  test('claimedPoints 计入签到之外的收割增量', async () => {
+    const sim = { total: 0, claimed: false }
+    const routes = {
+      'GET /api/workspace/auth/points-summary': () => ok({
+        permanent: sim.total,
+        daily: 0,
+        dailyCheckIn: sim.claimed ? { ...CLAIMED_TODAY, amount: 2000 } : AVAILABLE_TODAY,
+      }),
+      'POST /api/workspace/points/first-login': ok({ alreadyProcessed: true, dailyQuota: 0 }),
+      'POST /api/workspace/points/daily-check-in': () => {
+        sim.total += 2000
+        sim.claimed = true
+        return ok({ dailyCheckIn: { ...CLAIMED_TODAY, amount: 2000 } })
+      },
+      'GET /api/workspace/onboarding/tasks': ok({ tasks: { ...ALL_FALSE_TASKS }, earned: 0, total: 300 }),
+      'POST /api/workspace/onboarding/tasks/complete': () => {
+        sim.total += 50
+        return ok({ alreadyCompleted: false, balance: sim.total })
+      },
+    }
+    const { farm } = makeFarm(routes)
+    const r = await farm.runDaily()
+    expect(r.ok).toBe(true)
+    expect(r.checkIn.amount).toBe(2000)
+    expect(r.extraPoints).toBe(300)
+    expect(r.claimedPoints).toBe(2300)
+  })
+
+  test('includeCheckIn=false 时 claimedPoints 只统计农场奖励增量', async () => {
+    const sim = { total: 0 }
+    const routes = {
+      'GET /api/workspace/auth/points-summary': () => ok({ permanent: sim.total, daily: 0, dailyCheckIn: CLAIMED_TODAY }),
+      'POST /api/workspace/points/first-login': ok({ alreadyProcessed: true, dailyQuota: 0 }),
+      'GET /api/workspace/onboarding/tasks': ok({ tasks: { ...ALL_FALSE_TASKS }, earned: 0, total: 60 }),
+      'POST /api/workspace/onboarding/tasks/complete': () => {
+        sim.total += 40
+        return ok({ alreadyCompleted: false, balance: sim.total })
+      },
+    }
+    const { farm } = makeFarm(routes, { auth: TOKEN_ONLY })
+    const r = await farm.runDaily({ includeCheckIn: false })
+    expect(r.ok).toBe(true)
+    expect(r.checkIn).toBeNull()
+    expect(r.extraPoints).toBe(240)
+    expect(r.claimedPoints).toBe(240)
+  })
+})

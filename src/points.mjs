@@ -1,14 +1,11 @@
 import {
-  COOKIE_NAME,
   REWARD_VERIFICATION_INVALID,
   REWARD_VERIFICATION_REQUIRED,
-  WORKSPACE_BASE,
 } from './constants.mjs'
 import { LoomyApiError, rewardChallengeFrom } from './errors.mjs'
 import { GeetestServer } from './geetest-server.mjs'
 import { openInDefaultBrowser } from './local-server.mjs'
 import { beijingDateString, clipText, isPlainObject, nextBeijingMidnightIso } from './util.mjs'
-import { normalizeCookie } from './workspace.mjs'
 
 export const CHECKIN_ACTION_ID = 'loomy-checkin'
 export const CHECKIN_ACTION = Object.freeze({
@@ -16,29 +13,6 @@ export const CHECKIN_ACTION = Object.freeze({
   label: '立即签到',
   labels: { zh: '立即签到', 'zh-TW': '立即簽到', en: 'Check in now' },
 })
-const CHECKIN_TIMEOUT_MS = 20_000
-const NO_WEB_SESSION = '未签到：Loomy 的每日签到要用网页会话 loomy_web_session，这个账号没有。请在 loomy.xunfei.cn 网页登录，从浏览器 Cookie 复制 loomy_web_session 的值，用「Loomy 网页 Cookie 粘贴（loomy_web_session）」重新登录'
-
-function webSessionValue(auth) {
-  const raw = String(auth?.cookie || auth?.refresh || '').trim()
-  if (!raw) return ''
-  const normalized = normalizeCookie(raw)
-  const match = new RegExp(`(?:^|;\\s*)${COOKIE_NAME}=([^;]*)`).exec(normalized)
-  const value = (match ? match[1] : '').trim()
-  if (!value || /[\s;,"\\\x00-\x1f\x7f]/.test(value)) return ''
-  return value
-}
-
-function webSaid(payload, text) {
-  const e = payload?.error
-  const words = [typeof e === 'string' ? e : e?.code, e?.message, payload?.code, payload?.message, payload?.msg]
-    .filter((x) => (typeof x === 'string' && x.trim()) || typeof x === 'number')
-    .map((x) => String(x).trim())
-  if (words.length) return [...new Set(words)].join(' ')
-  const said = String(text ?? '').replace(/\s+/g, ' ').trim()
-  return said.length > 200 ? `${said.slice(0, 200).trimEnd()}…` : said
-}
-
 function numberOrNull(value) {
   if (value === null || value === undefined || typeof value === 'boolean' || (typeof value === 'string' && !value.trim())) return null
   const n = Number(value)
@@ -190,7 +164,6 @@ export function createPointsService({
   geetest = null,
   solver = null,
   now = Date.now,
-  fetchImpl = fetch,
 } = {}) {
   const verifyServer = geetest || new GeetestServer({ log, now })
   const usageCache = new Map()
@@ -268,11 +241,11 @@ export function createPointsService({
     return result
   }
 
-  async function solveChallenge({ auth, client, challenge, today, expectedAvailable, allowInteractive = false }) {
+  async function solveChallenge({ auth, client, challenge, today, expectedAvailable, allowInteractive = false, signal }) {
     if (!solver) return null
     let materials
     try {
-      materials = await solver.solve(challenge.captchaId)
+      materials = await solver.solve(challenge.captchaId, signal ? { signal } : {})
     } catch (error) {
       log(`[loomy-desktop] ${clipText(error?.message ?? error, 200)}，回退到人工验证`)
       return null
@@ -292,6 +265,7 @@ export function createPointsService({
       allowEvidence: true,
       allowInteractive,
       expectedAvailable,
+      signal,
     })
     if (retried.kind === 'claimed' || retried.kind === 'done') return retried
     log(`[loomy-desktop] Geetest 自动验证后签到未确认：${clipText(retried.message ?? retried.kind, 200)}`)
@@ -341,72 +315,104 @@ export function createPointsService({
     }
   }
 
-  async function autoCheckin(getAuth, _provider, options = {}) {
-    const auth = await Promise.resolve().then(() => getAuth()).catch(() => null)
-    if (!auth || !auth.access) return { outcome: 'failed', message: 'Loomy：未登录' }
-    const cookie = webSessionValue(auth)
-    if (!cookie) return { outcome: 'failed', message: NO_WEB_SESSION }
-    const date = beijingDateString(new Date(now()))
-    const base = String(auth.workspaceBase || WORKSPACE_BASE).replace(/\/+$/, '')
-    let res
+  async function checkinCore(auth, { interactive = false, signal } = {}) {
+    if (!auth || (!auth.cookie && !auth.refresh && !modelSessionUsable(auth))) return { kind: 'unauthenticated' }
+    let client
     try {
-      const timeout = AbortSignal.timeout(CHECKIN_TIMEOUT_MS)
-      res = await fetchImpl(`${base}/api/workspace/points/daily-check-in`, {
-        method: 'POST',
-        headers: { Cookie: `${COOKIE_NAME}=${cookie}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ businessDate: date }),
-        redirect: 'manual',
-        signal: options?.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
+      client = clientFor(auth)
+    } catch (error) {
+      return { kind: 'failed', message: `连接 Loomy 工作区失败：${clipText(error?.message ?? error, 200)}` }
+    }
+    const today = beijingDateString(new Date(now()))
+    let summary
+    try {
+      summary = await readSummary(auth, signal ? { signal } : {})
+    } catch (error) {
+      if (isAuthError(error)) {
+        return { kind: 'auth-error', authExpired: !modelSessionUsable(auth), message: clipText(error.message, 200) }
+      }
+      return { kind: 'failed', message: `读取积分失败：${clipText(error?.message ?? error, 200)}` }
+    }
+    if (summary.dailyCheckIn?.status === 'claimed' && summary.dailyCheckIn.businessDate === today) {
+      return { kind: 'already', today, summary, dailyCheckIn: summary.dailyCheckIn }
+    }
+    const expectedAvailable = summary.dailyCheckIn?.status === 'available'
+    let result
+    try {
+      result = await claimWithEvidence({
+        auth, client, businessDate: today, allowEvidence: true, allowInteractive: interactive, expectedAvailable, signal,
       })
-    } catch (e) {
-      return { outcome: 'failed', message: `每日签到请求失败：${e?.message ?? e}` }
+    } catch (error) {
+      return { kind: 'failed', message: `每日签到请求失败：${clipText(error?.message ?? error, 200)}` }
     }
-    const text = await res.text().catch(() => '')
-    let payload = null
-    try { payload = JSON.parse(text) } catch { }
-    const said = webSaid(payload, text)
-    if (res.status === 401 || (res.status >= 300 && res.status < 400)) {
-      return { outcome: 'failed', message: `未签到：Loomy 网页签到返回 HTTP ${res.status}，网页会话 loomy_web_session 多半已失效，请在网页重新登录后复制新的值（Loomy 网页 Cookie 粘贴）${said ? `（${said}）` : ''}` }
-    }
-    if (res.status === 409 && payload?.code === REWARD_VERIFICATION_REQUIRED) {
-      if (solver) {
-        const challenge = rewardChallengeFrom(payload)
-        let client = null
-        try { client = clientFor(auth) } catch { }
-        if (client && challenge?.captchaId && challenge?.verificationId) {
-          const solved = await solveChallenge({
-            auth, client, challenge, today: date, expectedAvailable: false, allowInteractive: false,
-          })
-          if (solved && (solved.kind === 'claimed' || solved.kind === 'done')) {
-            const amount = numberOrNull(solved.amount)
-            return {
-              outcome: 'done',
-              message: `今日（${date}）签到已确认${amount != null ? `：每日赠送 ${amount} 积分` : ''}（已自动通过极验滑块验证）`,
-              ...(typeof solved.dailyCheckIn?.resetsAt === 'string' && solved.dailyCheckIn.resetsAt ? { until: solved.dailyCheckIn.resetsAt } : {}),
-            }
-          }
-          if (solved?.kind === 'auth-expired') {
-            return { outcome: 'failed', message: '未签到：Loomy 登录态已失效，请重新登录' }
-          }
+    if (result.kind === 'needs-verification') {
+      const solved = await solveChallenge({
+        auth, client, challenge: result.challenge, today, expectedAvailable, allowInteractive: interactive, signal,
+      })
+      if (solved && (solved.kind === 'claimed' || solved.kind === 'done')) {
+        return { ...solved, today, summary, solvedByCaptcha: true }
+      }
+      if (solved?.kind === 'auth-expired') {
+        return { kind: 'auth-error', authExpired: !modelSessionUsable(auth), message: 'Loomy 登录态已失效，请重新登录' }
+      }
+      if (!interactive) {
+        return {
+          kind: 'captcha',
+          today,
+          summary,
+          message: '今日签到需要安全验证（极验 Geetest）：自动求解未成功，请点 Loomy 账号卡片上的「立即签到」打开验证页，滑过后会自动完成今日签到',
         }
       }
+      const page = await startGeetestVerification({
+        auth, client, challenge: result.challenge, today, expectedAvailable,
+      })
+      return { kind: 'verification-page', today, url: page.url, message: page.message }
+    }
+    return { ...result, today, summary }
+  }
+
+  async function autoCheckin(getAuth, _provider, options = {}) {
+    const auth = await Promise.resolve().then(() => getAuth()).catch(() => null)
+    if (!auth || (!auth.cookie && !auth.refresh && !modelSessionUsable(auth))) return { outcome: 'failed', message: 'Loomy：未登录' }
+    let result
+    try {
+      result = await checkinCore(auth, { interactive: false, signal: options?.signal })
+    } catch (error) {
+      return { outcome: 'failed', message: `每日签到请求失败：${clipText(error?.message ?? error, 200)}` }
+    }
+    const until = result.summary?.dailyCheckIn?.resetsAt || result.dailyCheckIn?.resetsAt
+    const captchaNote = result.solvedByCaptcha ? '（已自动通过极验滑块验证）' : ''
+    if ((result.kind === 'claimed' || result.kind === 'done') && result.dailyCheckIn?.status === 'claimed') {
+      const amount = numberOrNull(result.amount ?? result.dailyCheckIn?.amount)
       return {
-        outcome: 'captcha',
-        until: nextBeijingMidnightIso(now()),
-        message: '今日签到需要安全验证（极验 Geetest）：自动求解未成功，请点 Loomy 账号卡片上的「立即签到」打开验证页，滑过后会自动完成今日签到',
+        outcome: 'done',
+        message: `今日（${result.today}）签到已确认${amount != null ? `：每日赠送 ${amount} 积分` : ''}${captchaNote}`,
+        ...(until ? { until } : {}),
       }
     }
-    if (!res.ok) return { outcome: 'failed', message: `未签到：Loomy 网页签到返回 HTTP ${res.status}${said ? `：${said}` : ''}` }
-    const day = payload?.data?.dailyCheckIn
-    if (payload?.success !== true || day?.status !== 'claimed' || day?.businessDate !== date) {
-      return { outcome: 'failed', message: `未确认今日（${date}）签到：Loomy 回答 ${text.replace(/\s+/g, ' ').trim().slice(0, 200) || '空'}` }
+    if (result.kind === 'done' || result.kind === 'unconfirmed') {
+      return { outcome: 'failed', message: `未确认今日（${result.today}）签到：${result.message || '状态未确认'}` }
     }
-    const amount = numberOrNull(day.amount)
-    return {
-      outcome: 'done',
-      message: `今日（${date}）签到已确认${amount != null ? `：每日赠送 ${amount} 积分` : ''}`,
-      ...(typeof day.resetsAt === 'string' && day.resetsAt ? { until: day.resetsAt } : {}),
+    if (result.kind === 'already') {
+      const amount = numberOrNull(result.dailyCheckIn?.amount)
+      return {
+        outcome: 'done',
+        message: `今日（${result.today}）已签到${amount != null ? `：每日积分 ${amount}` : ''}`,
+        ...(until ? { until } : {}),
+      }
     }
+    if (result.kind === 'captcha') {
+      return { outcome: 'captcha', until: nextBeijingMidnightIso(now()), message: result.message }
+    }
+    if (result.kind === 'auth-error') {
+      return {
+        outcome: 'failed',
+        message: result.authExpired
+          ? '未签到：Loomy 登录态已失效，请重新登录'
+          : '未签到：Loomy 鉴权失败，模型登录仍有效；请稍后重试',
+      }
+    }
+    return { outcome: 'failed', message: result.message || '签到失败' }
   }
 
   async function manualCheckin(getAuth) {
@@ -414,46 +420,26 @@ export function createPointsService({
     if (!auth || (!auth.cookie && !auth.refresh && !modelSessionUsable(auth))) {
       return webSessionIssue(auth)
     }
-    const client = clientFor(auth)
-    const today = beijingDateString(new Date(now()))
-    let summary
+    let result
     try {
-      summary = await readSummary(auth)
+      result = await checkinCore(auth, { interactive: true })
     } catch (error) {
-      if (isAuthError(error)) return webSessionIssue(auth)
-      return { message: `读取积分失败：${clipText(error?.message ?? error, 200)}` }
+      return { message: `签到失败：${clipText(error?.message ?? error, 200)}` }
     }
-    if (summary.dailyCheckIn?.status === 'claimed' && summary.dailyCheckIn.businessDate === today) {
-      return { message: `今日已签到（每日积分 ${summary.daily ?? '?'} / 永久积分 ${summary.permanent ?? '?'} / 总积分 ${summary.total ?? '?'}）` }
-    }
-    const expectedAvailable = summary.dailyCheckIn?.status === 'available'
-    const result = await claimWithEvidence({
-      auth, client, businessDate: today, allowEvidence: true, allowInteractive: true, expectedAvailable,
-    })
+    const captchaNote = result.solvedByCaptcha ? '（已自动通过极验滑块验证）' : ''
+    const summary = result.summary
     if (result.kind === 'claimed') {
-      return { message: `${result.message}（每日积分 ${summary.daily !== null ? summary.daily : '?'}）`, credit: result.amount ?? undefined }
-    }
-    if (result.kind === 'done') {
-      return { message: result.message }
-    }
-    if (result.kind === 'auth-expired') return webSessionIssue(auth)
-    if (result.kind === 'needs-verification') {
-      const solved = await solveChallenge({
-        auth, client, challenge: result.challenge, today, expectedAvailable, allowInteractive: true,
-      })
-      if (solved?.kind === 'claimed') {
-        return {
-          message: `签到成功，获得 ${solved.amount ?? '?'} 每日积分（已自动通过极验滑块验证）`,
-          credit: solved.amount ?? undefined,
-        }
+      return {
+        message: `${result.message}（每日积分 ${summary?.daily ?? '?'}）${captchaNote}`,
+        credit: result.amount ?? undefined,
       }
-      if (solved?.kind === 'done') return { message: `${solved.message}（已自动通过极验滑块验证）` }
-      if (solved?.kind === 'auth-expired') return webSessionIssue(auth)
-      const page = await startGeetestVerification({
-        auth, client, challenge: result.challenge, today, expectedAvailable,
-      })
-      return { url: page.url, message: page.message }
     }
+    if (result.kind === 'done') return { message: `${result.message}${captchaNote}` }
+    if (result.kind === 'already') {
+      return { message: `今日已签到（每日积分 ${summary?.daily ?? '?'} / 永久积分 ${summary?.permanent ?? '?'} / 总积分 ${summary?.total ?? '?'}）` }
+    }
+    if (result.kind === 'verification-page') return { url: result.url, message: result.message }
+    if (result.kind === 'auth-error' || result.kind === 'unauthenticated') return webSessionIssue(auth)
     return { message: result.message || '签到失败' }
   }
 

@@ -78,12 +78,13 @@ function LoomyDesktopAuthPlugin(input = {}) {
     return modelSidecar
   }
   const actionsSupported = Boolean(magpie?.cardActions)
+  const geetestSolver = createGeetestSolver({ log })
   const points = createPointsService({
     clientFor,
     evidence,
     log,
     actionsSupported,
-    solver: createGeetestSolver({ log }),
+    solver: geetestSolver,
   })
   const quotaFarm = createQuotaFarm({
     fetchImpl: fetch,
@@ -91,6 +92,7 @@ function LoomyDesktopAuthPlugin(input = {}) {
     state: createQuotaFarmState(),
     headersForGrant: (auth, opts) => evidence.headersForGrant(auth, opts),
     evidenceHeaders: (auth) => evidence.headersFor(auth),
+    solveVerification: (challenge, opts) => geetestSolver.solve(challenge.captchaId, opts),
   })
 
   const auth = {
@@ -206,9 +208,9 @@ function LoomyDesktopAuthPlugin(input = {}) {
       if (String(process.env.LOOMY_DESKTOP_AUTO_FARM ?? '0') === '1') {
         try {
           const authNow = await Promise.resolve().then(() => getAuth()).catch(() => null)
-          if (authNow && (authNow.cookie || authNow.refresh)) {
+          if (authNow) {
             const report = await quotaFarm.runDaily({ auth: authNow, includeCheckIn: false, reason: 'auto-checkin', signal: options?.signal })
-            if (report?.ok && Number(report.claimedPoints) > 0) {
+            if (Number(report?.claimedPoints) > 0) {
               const tail = `；额外收菜 +${report.claimedPoints} 积分`
               base.message = `${base.message || '签到完成'}${tail}`
               if (typeof base.credit === 'number') base.credit += Number(report.claimedPoints) || 0
@@ -236,7 +238,7 @@ function LoomyDesktopAuthPlugin(input = {}) {
         }
       }
       if (id === FARM_ACTION.id) {
-        if (!authNow || (!authNow.cookie && !authNow.refresh)) return { message: '请先登录 Loomy Agent' }
+        if (!authNow || (!authNow.access && !authNow.cookie && !authNow.refresh)) return { message: '请先登录 Loomy Agent' }
         try {
           const report = await quotaFarm.runDaily({ auth: authNow, force: true, reason: 'action', signal: params?.signal })
           if (report?.authExpired) return { message: 'Loomy 登录态已失效，请重新登录', signIn: 'expired' }
